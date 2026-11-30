@@ -3192,13 +3192,24 @@ export default function PurchaseInvoices() {
       void syncPurchaseInvoiceDocument(updatedInvoice, t.purchaseInvoicesUi.supplierInvoiceNoStripPrefix).catch((docErr) => {
         console.warn('[PurchaseInvoices] document sync:', docErr);
       });
+      const postingFailed = !saveAsDraft && saveResult.accounting?.success === false;
       toast({
         title: saveAsDraft
           ? t.purchaseInvoicesUi.draftSavedTitle
-          : t.purchaseInvoicesUi.purchaseInvoiceUpdatedTitle,
+          : postingFailed
+            ? t.purchaseInvoicesUi.transactionEngineFailureTitle
+            : t.purchaseInvoicesUi.purchaseInvoiceUpdatedTitle,
         description: saveAsDraft
           ? t.purchaseInvoicesUi.draftSavedDesc.replace('{number}', updatedInvoice.invoiceNumber)
-          : `${updatedInvoice.invoiceNumber} — ${updatedInvoice.supplierName}`,
+          : postingFailed
+            ? `${updatedInvoice.invoiceNumber} — ${
+              saveResult.accounting?.error
+              || saveResult.accounting?.errors?.join('; ')
+              || t.purchaseInvoicesUi.purchaseSavedPartialSync
+            }`
+            : `${updatedInvoice.invoiceNumber} — ${updatedInvoice.supplierName}`,
+        variant: postingFailed ? 'destructive' : undefined,
+        duration: postingFailed ? 15000 : undefined,
       });
       upsertInvoiceInList(updatedInvoice);
       scheduleLoadInvoiceList({ includeInvoiceId: updatedInvoice.id, delayMs: 4000 });

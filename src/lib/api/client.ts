@@ -3795,6 +3795,12 @@ export const api = {
     update: (id: string, data: any) => {
       return apiFetch<any>(`/supplier-returns/${id}`, { method: 'PUT', body: JSON.stringify(data) });
     },
+    cancel: (id: string) => {
+      return apiFetch<{ success: boolean; stockRestored?: number; journalsReversed?: number }>(
+        `/supplier-returns/${id}/cancel`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    },
     delete: (id: string) => {
       return apiFetch<any>(`/supplier-returns/${id}`, { method: 'DELETE' });
     },

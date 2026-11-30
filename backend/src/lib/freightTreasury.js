@@ -153,7 +153,6 @@ async function applyCaixaRegisterDelta(client, caixaId, delta) {
  */
 async function syncFreightCaixaRegister(client, inv, prior = {}) {
   const landing = landingCostsFromInvoice(inv);
-  const treasury = await resolveFreightTreasuryGl(client, inv);
   const priorCaixaId = String(prior.caixaId || '').trim();
   const priorAmount = roundMoney(prior.landingCosts || 0);
 
@@ -161,7 +160,9 @@ async function syncFreightCaixaRegister(client, inv, prior = {}) {
     await applyCaixaRegisterDelta(client, priorCaixaId, priorAmount);
   }
 
-  if (treasury.paymentSource === 'caixa' && treasury.caixaId && landing > 0) {
+  if (landing <= 0) return;
+  const treasury = await resolveFreightTreasuryGl(client, inv);
+  if (treasury.paymentSource === 'caixa' && treasury.caixaId) {
     await applyCaixaRegisterDelta(client, treasury.caixaId, -landing);
   }
 }

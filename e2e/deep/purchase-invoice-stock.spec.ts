@@ -36,7 +36,7 @@ test.describe('Purchase invoice → stock E2E', () => {
     await productDialog.getByRole('row').filter({ hasText: product.sku }).click();
     await expect(page.getByText(product.sku).first()).toBeVisible();
 
-    await page.getByRole('button', { name: /^save$/i }).click();
+    await page.getByRole('button', { name: /^confirm$/i }).click();
 
     await expect(page).toHaveURL(/\/purchase-invoices(?!\/new)/, { timeout: 45_000 });
 

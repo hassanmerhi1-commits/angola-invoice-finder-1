@@ -79,6 +79,79 @@ async function reduceCustomerInvoiceOpenItem(client, invoiceDocumentId, amount) 
   return { id: row.id, applied, documentNumber: row.document_number };
 }
 
+const CREDIT_QTY_TOLERANCE = 0.0001;
+const CREDIT_VALUE_TOLERANCE = 0.5;
+
+/**
+ * A credit note may only return what was sold, minus what earlier notes already returned.
+ * The screen shows the same limit; this is the server's copy so a stale screen or a
+ * direct request cannot refund or restock more than the invoice.
+ */
+async function assertCreditNoteWithinInvoice(client, sale, items, noteTotal) {
+  const soldRes = await client.query(
+    'SELECT product_id, quantity FROM sale_items WHERE sale_id = $1',
+    [sale.id],
+  );
+  const sold = new Map();
+  for (const row of soldRes.rows || []) {
+    const pid = String(row.product_id || '').trim();
+    if (!pid) continue;
+    sold.set(pid, (sold.get(pid) || 0) + Number(row.quantity || 0));
+  }
+
+  const priorRes = await client.query(
+    `SELECT cn.id, cn.total, cni.product_id, cni.quantity
+     FROM credit_notes cn
+     LEFT JOIN credit_note_items cni ON cni.credit_note_id = cn.id
+     WHERE cn.original_invoice_id = $1
+       AND COALESCE(cn.status, 'issued') NOT IN ('cancelled', 'draft')`,
+    [sale.id],
+  );
+  const credited = new Map();
+  const priorTotals = new Map();
+  for (const row of priorRes.rows || []) {
+    priorTotals.set(String(row.id), Number(row.total || 0));
+    const pid = String(row.product_id || '').trim();
+    if (!pid) continue;
+    credited.set(pid, (credited.get(pid) || 0) + Number(row.quantity || 0));
+  }
+
+  const requested = new Map();
+  for (const item of items) {
+    const pid = String(item.productId || item.product_id || '').trim();
+    const qty = Number(item.quantity || 0);
+    if (!Number.isFinite(qty) || qty < 0) {
+      throw new Error('Nota de crédito: quantidade inválida');
+    }
+    if (!pid) continue;
+    if (!sold.has(pid)) {
+      throw new Error(
+        `Nota de crédito: o produto ${item.productName || item.product_name || pid} não está na fatura ${sale.invoice_number}`,
+      );
+    }
+    requested.set(pid, (requested.get(pid) || 0) + qty);
+  }
+
+  for (const [pid, qty] of requested) {
+    const left = (sold.get(pid) || 0) - (credited.get(pid) || 0);
+    if (qty > left + CREDIT_QTY_TOLERANCE) {
+      const label = items.find((i) => String(i.productId || i.product_id || '') === pid);
+      throw new Error(
+        `Nota de crédito: ${label?.productName || label?.product_name || pid} — restam ${Math.max(0, left)} na fatura ${sale.invoice_number}, pedido ${qty}`,
+      );
+    }
+  }
+
+  const priorTotal = [...priorTotals.values()].reduce((s, v) => s + v, 0);
+  const invoiceTotal = Number(sale.total || 0);
+  const rounding = Math.max(CREDIT_VALUE_TOLERANCE, invoiceTotal * 0.002);
+  if (invoiceTotal > 0 && priorTotal + noteTotal > invoiceTotal + rounding) {
+    throw new Error(
+      `Nota de crédito: valor ${noteTotal} maior que o restante da fatura ${sale.invoice_number} (${roundMoney(Math.max(0, invoiceTotal - priorTotal))})`,
+    );
+  }
+}
+
 async function processCreditNote(client, data) {
   await ensureCreditNoteRestoreStockColumn(db);
 
@@ -106,7 +179,7 @@ async function processCreditNote(client, data) {
   if (!items || items.length === 0) throw new Error('Nota de crédito deve ter pelo menos um item');
 
   const saleRes = await client.query(
-    `SELECT * FROM sales WHERE id = $1 LIMIT 1`,
+    `SELECT * FROM sales WHERE id = $1 LIMIT 1 FOR UPDATE`,
     [originalInvoiceId],
   );
   if (!saleRes.rows.length) throw new Error('Fatura original não encontrada');
@@ -114,6 +187,23 @@ async function processCreditNote(client, data) {
   if (String(sale.fiscal_status || 'issued') === 'cancelled') {
     throw new Error('Fatura original está cancelada');
   }
+  if (String(sale.status || '').toLowerCase() === 'voided') {
+    throw new Error('Fatura original está anulada');
+  }
+  const voidedJournal = await client.query(
+    `SELECT id FROM journal_entries
+     WHERE reference_type = 'void' AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT) LIMIT 1`,
+    [sale.id],
+  );
+  if (voidedJournal.rows.length) {
+    throw new Error('Fatura original está anulada');
+  }
+
+  const requestedTotal = roundMoney(
+    items.reduce((s, i) => s + Number(i.subtotal || 0), 0)
+    + items.reduce((s, i) => s + Number(i.taxAmount || i.tax_amount || 0), 0),
+  );
+  await assertCreditNoteWithinInvoice(client, sale, items, requestedTotal);
 
   const branchRow = await knownBranchRow(branchIdInput, sale.branch_id, branchNameInput, sale.branch_name);
   const branchId = branchRow?.id || null;
@@ -717,4 +807,5 @@ module.exports = {
   processCreditNote,
   processDebitNote,
   processTransportDocument,
+  assertCreditNoteWithinInvoice,
 };

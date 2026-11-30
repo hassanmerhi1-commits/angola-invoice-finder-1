@@ -39,6 +39,48 @@ const SEQUENCE_DOCUMENT_TYPES = new Set(Object.keys(DOCUMENT_SEQUENCE_CONFIG));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function forbidden(message) {
+  const err = new Error(message);
+  err.status = 403;
+  err.code = 'TX_TYPE_DENIED';
+  return err;
+}
+
+/**
+ * Users without accounting rights may only post the documents their job covers.
+ * Free journal lines are an accounting action.
+ */
+async function assertCanProcessTransaction(req, body) {
+  const can = (perm) => userHasPermission(req.user?.role, req.user?.permissionOverrides, perm);
+  if (can('accounting_create') || can('accounting_journal')) return;
+
+  const txType = String(body?.transactionType || '').toLowerCase();
+  const hasLines = Array.isArray(body?.journalLines) && body.journalLines.length > 0;
+  const purchase = can('purchase_create') || can('purchase_receive');
+
+  if ((txType === 'purchase_invoice' || txType === 'purchase' || txType === 'purchase_receive') && purchase) return;
+
+  if (txType === 'credit_note' && body?.openItem?.entityType === 'supplier' && purchase) {
+    const link = (body.documentLinks || []).find((dl) =>
+      ['fatura_compra', 'purchase_invoice'].includes(String(dl?.targetType || '')));
+    if (!link?.targetId) throw forbidden('Devolução sem fatura de compra');
+    const inv = await db.query('SELECT total FROM purchase_invoices WHERE id = $1 LIMIT 1', [link.targetId]);
+    if (!inv.rows[0]) throw forbidden('Fatura de compra não encontrada');
+    const debit = hasLines
+      ? body.journalLines.reduce((s, l) => s + (Number(l?.debit) || 0), 0)
+      : 0;
+    if (debit > Number(inv.rows[0].total || 0) + 0.5) {
+      throw forbidden('Devolução maior do que a fatura');
+    }
+    return;
+  }
+
+  if ((txType === 'adjustment' || txType === 'stock_transfer' || txType === 'transfer')
+    && can('inventory_adjust') && !hasLines) return;
+
+  throw forbidden(`Sem permissão para lançar ${txType || 'este documento'}`);
+}
+
 /**
  * Latest movements for a few product ids.
  * A single WHERE product_id IN (...) AND warehouse_id = ? ORDER BY created_at DESC
@@ -621,7 +663,8 @@ module.exports = function(broadcastTable) {
     const client = await db.pool.connect();
     try {
       const txType = String(req.body?.transactionType || '').toLowerCase();
-      if (txType === 'adjustment' || txType === 'manual' || txType === 'journal') {
+      await assertCanProcessTransaction(req, req.body);
+      if (txType !== 'purchase_invoice') {
         const postingDate = toISODateOnly(
           req.body.date || req.body.entryDate || req.body.entry_date,
         );
@@ -630,6 +673,11 @@ module.exports = function(broadcastTable) {
 
       await client.query('BEGIN');
       const body = { ...(req.body || {}) };
+      if (req.user?.id) {
+        body.userId = req.user.id;
+        body.userName = req.user.name || req.user.username || body.userName;
+        if (body.createdBy) body.createdBy = req.user.id;
+      }
       body.canAuthorizeNewReceipt = userHasPermission(
         req.user?.role,
         req.user?.permissionOverrides,
@@ -690,7 +738,7 @@ module.exports = function(broadcastTable) {
         : (error.message || 'Transaction failed');
       const status = isUniqueSkuBranchError(error)
         ? 409
-        : (error.status === 403 || error.code === 'BACKDATE_DENIED' || error.code === 'EDIT_HISTORICAL_DENIED')
+        : (error.status === 403 || error.code === 'BACKDATE_DENIED' || error.code === 'EDIT_HISTORICAL_DENIED' || error.code === 'TX_TYPE_DENIED')
           ? 403
           : 500;
       return res.status(status).json({

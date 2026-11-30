@@ -7,6 +7,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { requireAuth } = require('../middleware/requireAuth');
 const { requirePermission } = require('../middleware/requirePermission');
+const { attachUserBranchScope, isForeignBranch } = require('../middleware/branchScope');
 const { logFiscalEventFromReq } = require('../lib/fiscalAudit');
 const { getAgtConfig, saveAgtConfig } = require('../agt/agtConfig');
 const {
@@ -364,11 +365,17 @@ module.exports = function(broadcastTable) {
    * Void invoice at AGT
    * POST /api/agt/void  { invoiceId, reason }
    */
-  router.post('/void', requireAuth, requirePermission('pos_void'), async (req, res) => {
+  router.post('/void', requireAuth, requirePermission('pos_void'), attachUserBranchScope, async (req, res) => {
     try {
       const { invoiceId, reason } = req.body;
       if (!invoiceId) {
         return res.status(400).json({ error: 'invoiceId is required' });
+      }
+      if (req.branchScope?.forceBranchId) {
+        const owner = await require('../db').query('SELECT branch_id FROM sales WHERE id = $1 LIMIT 1', [invoiceId]);
+        if (owner.rows[0] && isForeignBranch(req.branchScope, owner.rows[0].branch_id)) {
+          return res.status(403).json({ error: 'Factura de outra filial' });
+        }
       }
 
       const result = await voidFiscalInvoice(invoiceId, {

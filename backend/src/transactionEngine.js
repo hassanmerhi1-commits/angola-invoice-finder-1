@@ -437,12 +437,14 @@ async function applyWeightedAverageCostAfterIn(client, productId, quantityIn, un
   );
   const skuKey = String(skuRow.rows[0]?.sku || '').trim();
   if (skuKey) {
+    // Other cities keep the cost of the stock they hold; only empty rows take the new cost.
     await client.query(
       `UPDATE products
        SET cost = $1, last_cost = $2, avg_cost = $1, updated_at = CURRENT_TIMESTAMP
        WHERE ${coalesceActiveNotZero(db, 'is_active')}
          AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($3)
-         AND id != $4`,
+         AND id != $4
+         AND COALESCE(stock, 0) <= 0`,
       [nextAvg, nextLast, skuKey, productId],
     );
   }
@@ -2904,9 +2906,24 @@ async function processPurchaseReceive(client, orderId, receivedQuantities, recei
     [receivedBy, orderId]
   );
 
-  // Journal entry — merchandise debit + freight debit + supplier credit
-  const subtotal = parseFloat(order.subtotal || 0);
-  const taxAmount = parseFloat(order.tax_amount || 0);
+  // Journal entry — merchandise debit + freight debit + supplier credit.
+  // A partial receipt books only the share that entered stock.
+  const orderedValue = roundMoney(itemsResult.rows.reduce(
+    (sum, item) => sum + roundMoney(item.unit_cost || 0) * (parseFloat(item.quantity) || 0),
+    0,
+  ));
+  const receivedValue = roundMoney(receiveCostPlan.reduce(
+    (sum, entry) => sum + (entry.receivedQty > 0 ? entry.lineTotal : 0),
+    0,
+  ));
+  const receivedShare = orderedValue > 0 && receivedValue < orderedValue - 0.01
+    ? receivedValue / orderedValue
+    : 1;
+  const subtotal = roundMoney(parseFloat(order.subtotal || 0) * receivedShare);
+  const taxAmount = roundMoney(parseFloat(order.tax_amount || 0) * receivedShare);
+  if (receivedShare < 1) {
+    console.log(`[TX ENGINE] Partial receive ${order.order_number}: ${receivedValue} of ${orderedValue} (${(receivedShare * 100).toFixed(1)}%)`);
+  }
   const supplierAccountCode = await getEntityAccountCode(client, 'supplier', order.supplier_id, order.supplier_name);
   const purchaseAccountCode = await resolveBranchPurchaseAccountCode(client, order.branch_id);
   const journalLines = buildPurchaseReceiveGlLines({
@@ -3469,6 +3486,7 @@ module.exports = {
   createOpenItem,
   clearOpenItems,
   reduceSupplierInvoiceOpenItem,
+  resolveSupplierPayableDocumentIds,
   adoptPurchaseOrderOpenItemForInvoice,
   syncSupplierBalanceFromOpenItems,
   syncClientBalanceFromOpenItems,

@@ -1063,7 +1063,15 @@ export default function FiscalDocuments() {
                                 <Button 
                                   variant="ghost" 
                                   size="sm"
-                                  onClick={() => cancelReturn(ret.id, user?.id || '')}
+                                  onClick={() => {
+                                    cancelReturn(ret.id, user?.id || '').catch((err: unknown) => {
+                                      toast({
+                                        title: fd.actionCancel,
+                                        description: err instanceof Error ? err.message : String(err),
+                                        variant: 'destructive',
+                                      });
+                                    });
+                                  }}
                                   title={fd.actionCancel}
                                 >
                                   <XCircle className="w-4 h-4" />

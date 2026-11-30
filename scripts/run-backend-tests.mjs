@@ -51,6 +51,7 @@ const testFiles = [
   'test/entityCoaClaimCode.test.js',
   'test/transactionDataReset.test.js',
   'test/closeAccountCodeGap.test.js',
+  'test/goLiveGuards.test.js',
   'test/manualJournalEdit.test.js',
   'test/ensureAuthUsersReady.test.js',
   'test/passwordAuth.test.js',

@@ -130,6 +130,13 @@ describe('transactionEngine', { concurrency: 1 }, () => {
       const invoiceId = randomUUID();
       const invoiceNumber = 'PINV-TEST-001';
       const amount = 1500;
+      const caixaCode = `451${randomUUID().replace(/\D/g, '').padEnd(5, '0').slice(0, 5)}`;
+      await client.query(
+        `INSERT INTO chart_of_accounts
+           (id, code, name, account_type, account_nature, level, is_header, is_active, branch_id)
+         VALUES ($1, $2, 'Caixa - Main Branch', 'asset', 'debit', 4, 0, 1, $3)`,
+        [randomUUID(), caixaCode, branchId],
+      );
 
       await engine.createOpenItem(client, {
         entityType: 'supplier',

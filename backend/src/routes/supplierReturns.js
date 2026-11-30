@@ -6,6 +6,17 @@ const { randomUUID } = require('crypto');
 const db = require('../db');
 const { requirePermission } = require('../middleware/requirePermission');
 const { auditErpSafe } = require('../lib/erpAudit');
+const { attachUserBranchScope, resolveListBranchId, isForeignBranch } = require('../middleware/branchScope');
+
+/** A city-locked user may only touch that city's returns. */
+async function returnScopeError(req, id) {
+  const found = await db.query('SELECT branch_id FROM supplier_returns WHERE id = $1', [id]);
+  if (found.rows.length === 0) return { status: 404, error: 'Return not found' };
+  if (isForeignBranch(req.branchScope, found.rows[0].branch_id)) {
+    return { status: 403, error: 'Devolução de outra filial' };
+  }
+  return null;
+}
 
 function parseJsonColumn(val, fallback = []) {
   if (val == null || val === '') return fallback;
@@ -75,10 +86,12 @@ function mapToDb(ret) {
 
 module.exports = function (broadcastTable) {
   const router = express.Router();
+  router.use(attachUserBranchScope);
 
   router.get('/', async (req, res) => {
     try {
-      const { branchId } = req.query;
+      const branchId = resolveListBranchId(req, req.query.branchId);
+      if (branchId === undefined) return res.json([]);
       let query = 'SELECT * FROM supplier_returns WHERE 1=1';
       const params = [];
       if (branchId) {
@@ -99,6 +112,9 @@ module.exports = function (broadcastTable) {
       const result = await db.query('SELECT * FROM supplier_returns WHERE id = $1', [req.params.id]);
       if (result.rows.length === 0) {
         return res.status(404).json({ error: 'Return not found' });
+      }
+      if (isForeignBranch(req.branchScope, result.rows[0].branch_id)) {
+        return res.status(403).json({ error: 'Devolução de outra filial' });
       }
       res.json(mapRow(result.rows[0]));
     } catch (error) {
@@ -149,12 +165,49 @@ module.exports = function (broadcastTable) {
     }
   });
 
+  router.post('/:id/cancel', requirePermission('purchase_create', 'purchase_receive'), async (req, res) => {
+    const { cancelSupplierReturn } = require('../lib/supplierReturnPosting');
+    const client = await db.pool.connect();
+    try {
+      const scope = await returnScopeError(req, req.params.id);
+      if (scope) return res.status(scope.status).json({ error: scope.error });
+      await client.query('BEGIN');
+      const result = await cancelSupplierReturn(client, req.params.id, {
+        userId: req.user?.id,
+        userName: req.user?.name,
+      });
+      await client.query('COMMIT');
+      await broadcastTable('supplier_returns');
+      await broadcastTable('products');
+      await broadcastTable('suppliers');
+      await broadcastTable('journal_entries');
+      res.json({ success: true, ...result });
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+      console.error('[SUPPLIER RETURNS CANCEL]', error);
+      res.status(error.status || 500).json({ error: error.message || 'Failed to cancel supplier return' });
+    } finally {
+      client.release();
+    }
+  });
+
   router.put('/:id', requirePermission('purchase_create', 'purchase_receive'), async (req, res) => {
     try {
       const { id } = req.params;
-      const existing = await db.query('SELECT id FROM supplier_returns WHERE id = $1', [id]);
+      const existing = await db.query('SELECT id, branch_id, status FROM supplier_returns WHERE id = $1', [id]);
       if (existing.rows.length === 0) {
         return res.status(404).json({ error: 'Return not found' });
+      }
+      if (isForeignBranch(req.branchScope, existing.rows[0].branch_id)) {
+        return res.status(403).json({ error: 'Devolução de outra filial' });
+      }
+      const priorStatus = String(existing.rows[0].status || '').toLowerCase();
+      const nextStatus = String(req.body?.status || '').toLowerCase();
+      if (nextStatus === 'cancelled' && priorStatus !== 'cancelled') {
+        return res.status(409).json({ error: 'Use anular devolução — o stock, o fornecedor e o diário têm de voltar juntos' });
+      }
+      if (priorStatus === 'cancelled' && nextStatus && nextStatus !== 'cancelled') {
+        return res.status(409).json({ error: 'Devolução anulada não pode ser reaberta' });
       }
       const row = mapToDb({ ...req.body, id });
       await db.query(
@@ -195,6 +248,23 @@ module.exports = function (broadcastTable) {
 
   router.delete('/:id', requirePermission('admin_settings', 'purchase_create'), async (req, res) => {
     try {
+      const scope = await returnScopeError(req, req.params.id);
+      if (scope) return res.status(scope.status).json({ error: scope.error });
+      const posted = await db.query(
+        `SELECT id FROM stock_movements
+         WHERE reference_type IN ('supplier_return', 'credit_note') AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT)
+         LIMIT 1`,
+        [req.params.id],
+      );
+      const restored = await db.query(
+        `SELECT id FROM stock_movements
+         WHERE reference_type = 'supplier_return_cancel' AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT)
+         LIMIT 1`,
+        [req.params.id],
+      );
+      if (posted.rows.length && !restored.rows.length) {
+        return res.status(409).json({ error: 'Devolução lançada — anule-a em vez de eliminar' });
+      }
       const result = await db.query('DELETE FROM supplier_returns WHERE id = $1', [req.params.id]);
       if (result.rowCount === 0) {
         return res.status(404).json({ error: 'Return not found' });

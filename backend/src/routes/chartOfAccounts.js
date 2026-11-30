@@ -464,7 +464,7 @@ module.exports = function(broadcastTable) {
     }
   });
 
-  router.post('/ensure-entity-leaves', requirePermission('purchase_create', 'accounting_create', 'admin_settings', 'accounting_view'), async (req, res) => {
+  router.post('/ensure-entity-leaves', requirePermission('accounting_create', 'admin_settings'), async (req, res) => {
     let client = null;
     try {
       const { repairParentEntityCoaPostings } = require('../lib/repairParentEntityCoa');

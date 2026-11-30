@@ -152,6 +152,14 @@ export async function saveSupplierReturn(returnDoc: SupplierReturn): Promise<voi
   notifySupplierReturnsChanged();
 }
 
+/** Server puts stock back, reverses the return entry and the supplier debt in one step. */
+export async function cancelSupplierReturnOnServer(returnDoc: SupplierReturn): Promise<void> {
+  const response = await api.supplierReturns.cancel(returnDoc.id);
+  if (response.error) throw new Error(response.error);
+  mergeLocalReturn({ ...returnDoc, status: 'cancelled' });
+  notifySupplierReturnsChanged();
+}
+
 export function generateSupplierReturnNumber(branchCode: string): string {
   const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const seq = Date.now().toString().slice(-4);

@@ -23,11 +23,13 @@ import {
   getSupplierReturns,
   saveSupplierReturn,
   generateSupplierReturnNumber,
+  cancelSupplierReturnOnServer,
 } from '@/lib/supplierReturns';
 import { processTransaction } from '@/lib/transactionEngine';
 import { computeSupplierReturnPayableTotal } from '@/lib/supplierReturnPayable';
 import { useSuppliers } from '@/hooks/useERP';
 import { afterSupplierReturnMutation } from '@/lib/supplierReturnSync';
+import { localISODate } from '@/lib/workingDayAccess';
 import { saveDocument } from '@/lib/documentStorage';
 import type { ERPDocument } from '@/types/documents';
 import { useTranslation } from '@/i18n';
@@ -167,6 +169,8 @@ export function PurchaseReturnsTab({
   );
 
   const stockAdviceRef = useRef(0);
+  /** Same id + number on retry, so a second click after an error cannot post the return twice. */
+  const pendingReturnRef = useRef<{ invoiceId: string; id: string; returnNumber: string; documentId: string } | null>(null);
 
   const getAlreadyReturnedQty = useCallback((invoiceId: string, sourceLineId: string, productId: string) => {
     return returns
@@ -412,7 +416,15 @@ export function PurchaseReturnsTab({
     setSaving(true);
     try {
       const branchCode = selectedBranch.code || selectedBranch.name?.substring(0, 4).toUpperCase() || 'SEDE';
-      const returnNumber = generateSupplierReturnNumber(branchCode);
+      if (pendingReturnRef.current?.invoiceId !== selectedInvoice.id) {
+        pendingReturnRef.current = {
+          invoiceId: selectedInvoice.id,
+          id: generateId(),
+          returnNumber: generateSupplierReturnNumber(branchCode),
+          documentId: generateId(),
+        };
+      }
+      const { returnNumber } = pendingReturnRef.current;
 
       const items: SupplierReturnItem[] = selectedLines.map(line => {
         const subtotal = line.quantity * line.unitCost;
@@ -471,7 +483,7 @@ export function PurchaseReturnsTab({
       }
 
       const returnDoc: SupplierReturn = {
-        id: generateId(),
+        id: pendingReturnRef.current.id,
         returnNumber,
         branchId: invoiceBranchId,
         branchName: invoiceBranchName,
@@ -493,7 +505,7 @@ export function PurchaseReturnsTab({
 
       // Credit note to supplier (reduces payable / refund after payment) — not a debit note
       const debitNoteDoc: ERPDocument = {
-        id: generateId(),
+        id: pendingReturnRef.current.documentId,
         documentType: 'nota_credito',
         documentNumber: returnNumber,
         branchId: invoiceBranchId,
@@ -552,7 +564,7 @@ export function PurchaseReturnsTab({
           branchName: invoiceBranchName,
           userId: user?.id || '',
           userName: user?.name || user?.username || 'Sistema',
-          date: new Date().toISOString().slice(0, 10),
+          date: localISODate(),
           description: `Devolução de compra - ${returnNumber} — ${selectedInvoice.supplierName}`,
           amount: journalTotal,
           stockEntries: items.map(item => {
@@ -629,6 +641,7 @@ export function PurchaseReturnsTab({
 
       await saveSupplierReturn(returnDoc);
       await saveDocument(debitNoteDoc);
+      pendingReturnRef.current = null;
       await afterSupplierReturnMutation({
         invoiceId: selectedInvoice.id,
         branchId: invoiceBranchId,
@@ -653,6 +666,7 @@ export function PurchaseReturnsTab({
   }, [selectedInvoice, user, returnLines, reason, reasonDescription, notes, selectedBranch, loadData, onReturnsChanged, toast, buildReturnLinesForInvoice, getAlreadyReturnedQty]);
 
   const resetForm = () => {
+    pendingReturnRef.current = null;
     setSelectedInvoice(null);
     setReturnLines([]);
     setReason('damaged');
@@ -675,31 +689,27 @@ export function PurchaseReturnsTab({
 
   const handleCancel = useCallback(async (ret: SupplierReturn) => {
     if (ret.status !== 'pending') return;
-    // Reverse stock — add back IN
-    for (const item of ret.items) {
-      try {
-        await api.transactions.createStockMovement({
-          productId: item.productId,
-          warehouseId: ret.branchId,
-          movementType: 'IN',
-          quantity: item.quantity,
-          referenceType: 'adjustment',
-          referenceId: ret.id,
-          referenceNumber: ret.returnNumber,
-          notes: t.purchaseReturnsUi.cancelPurchaseReturnNotes,
-          createdBy: user?.name || 'Sistema',
-        });
-      } catch {
-        try { await api.products.updateStock(item.productId, item.quantity); } catch { }
-      }
+    try {
+      await cancelSupplierReturnOnServer(ret);
+    } catch (err: any) {
+      toast({
+        title: t.purchaseReturnsUi.errorTitle,
+        description: err?.message || t.purchaseReturnsUi.returnCreateFailed,
+        variant: 'destructive',
+      });
+      return;
     }
-    ret.status = 'cancelled';
-    await saveSupplierReturn(ret);
     await afterSupplierReturnMutation({ invoiceId: ret.purchaseOrderId, branchId: ret.branchId });
+    try {
+      await api.suppliers.reconcileBalances();
+    } catch {
+      // non-blocking
+    }
+    await refreshSuppliers();
     onReturnsChanged?.();
     toast({ title: t.purchaseReturnsUi.returnVoided, description: t.purchaseReturnsUi.stockRestored });
     await loadData();
-  }, [user, loadData, onReturnsChanged, toast]);
+  }, [loadData, onReturnsChanged, toast, refreshSuppliers]);
 
   const handleComplete = useCallback(async (ret: SupplierReturn) => {
     if (ret.status !== 'approved' && ret.status !== 'shipped') return;

@@ -974,13 +974,39 @@ async function applyChartCodeMoves(client, moves) {
   return applied;
 }
 
-async function rewriteMovedCodes(client, moves) {
-  for (const move of moves) {
-    try {
-      await rewriteStoredSupplierAccountCode(client, move.oldCode, move.newCode);
-    } catch (err) {
-      console.warn('[SCHEMA] chart code rewrite skipped:', err.message);
+/**
+ * Moves can chain or swap (A→B while B→C). Rewriting one by one would send A's
+ * records on to C, so every old code first becomes a unique token, then each
+ * token becomes its new code. Both passes share one transaction.
+ */
+async function rewriteMovedCodes(dbOrClient, moves) {
+  const real = (moves || []).filter((move) =>
+    move?.oldCode && move?.newCode && String(move.oldCode) !== String(move.newCode));
+  if (!real.length) return;
+  let client = dbOrClient;
+  let release = null;
+  if (dbOrClient?.pool && typeof dbOrClient.pool.connect === 'function') {
+    client = await dbOrClient.pool.connect();
+    release = () => client.release();
+  }
+  const runTag = Date.now().toString(36);
+  const token = (i) => `#mv${runTag}${i}`;
+  try {
+    if (release) await client.query('BEGIN');
+    for (let i = 0; i < real.length; i += 1) {
+      await rewriteStoredSupplierAccountCode(client, String(real[i].oldCode), token(i));
     }
+    for (let i = 0; i < real.length; i += 1) {
+      await rewriteStoredSupplierAccountCode(client, token(i), String(real[i].newCode));
+    }
+    if (release) await client.query('COMMIT');
+  } catch (err) {
+    if (release) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* already closed */ }
+    }
+    console.warn('[SCHEMA] chart code rewrite skipped:', err.message);
+  } finally {
+    if (release) release();
   }
 }
 
@@ -1461,4 +1487,5 @@ module.exports = {
   planLeafCodeCompaction,
   compactLeafCodeGaps,
   ensureLeafCodeGapsClosed,
+  rewriteMovedCodes,
 };

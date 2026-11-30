@@ -190,7 +190,7 @@ async function processTransactionBody(client, body) {
         const existingStock = await client.query(
           `SELECT id FROM stock_movements
            WHERE reference_id = $1
-             AND reference_type IN ('purchase_invoice', 'purchase', 'sale', 'transfer', 'adjustment', 'credit_note')
+             AND reference_type IN ('purchase_invoice', 'purchase', 'sale', 'transfer', 'adjustment', 'credit_note', 'supplier_return')
            ORDER BY created_at`,
           [documentId],
         );
@@ -236,6 +236,20 @@ async function processTransactionBody(client, body) {
             `[TX API] ${transactionType} ${documentNumber}: already processed (idempotent skip)`,
           );
           return skipped;
+        }
+      }
+
+      if (String(transactionType).toLowerCase() === 'credit_note' && openItem?.entityType === 'supplier') {
+        const invoiceLink = (documentLinks || []).find((dl) =>
+          ['fatura_compra', 'purchase_invoice'].includes(String(dl.targetType || ''))
+        );
+        if (invoiceLink?.targetId) {
+          const { assertSupplierReturnWithinInvoice } = require('./lib/supplierReturnPosting');
+          await assertSupplierReturnWithinInvoice(client, {
+            invoiceId: invoiceLink.targetId,
+            documentId,
+            stockEntries,
+          });
         }
       }
 
@@ -326,8 +340,10 @@ async function processTransactionBody(client, body) {
                 `UPDATE products
                  SET cost = $1, last_cost = $2, avg_cost = $1, updated_at = CURRENT_TIMESTAMP
                  WHERE ${coalesceActiveNotZero(db, 'is_active')}
-                   AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($3)`,
-                [nextAvgCost, nextLastCost, skuKey],
+                   AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($3)
+                   AND id != $4
+                   AND COALESCE(stock, 0) <= 0`,
+                [nextAvgCost, nextLastCost, skuKey, targetProductId],
               );
             }
 

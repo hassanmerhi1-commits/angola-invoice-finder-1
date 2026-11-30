@@ -6,9 +6,11 @@ import {
   SupplierReturnItem,
   getSupplierReturns, 
   saveSupplierReturn, 
-  generateSupplierReturnNumber 
+  generateSupplierReturnNumber,
+  cancelSupplierReturnOnServer,
 } from '@/lib/supplierReturns';
 import { api } from '@/lib/api/client';
+import { generateId } from '@/lib/utils';
 import { getCachedList, setCachedList } from '@/lib/listCache';
 import {
   afterSupplierReturnMutation,
@@ -59,7 +61,7 @@ export function useSupplierReturns(branchId?: string) {
     const total = subtotal + taxAmount;
 
     const supplierReturn: SupplierReturn = {
-      id: `sr_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      id: generateId(),
       returnNumber,
       branchId,
       branchName: branch?.name || '',
@@ -161,26 +163,7 @@ export function useSupplierReturns(branchId?: string) {
     const returns = await getSupplierReturns();
     const returnDoc = returns.find(r => r.id === returnId);
     if (returnDoc && returnDoc.status === 'pending') {
-      for (const item of returnDoc.items) {
-        try {
-          await api.transactions.createStockMovement({
-            productId: item.productId,
-            warehouseId: returnDoc.branchId,
-            movementType: 'IN',
-            quantity: item.quantity,
-            referenceType: 'adjustment',
-            referenceId: returnDoc.id,
-            referenceNumber: returnDoc.returnNumber,
-            notes: 'Supplier return cancellation',
-            createdBy: userId,
-          });
-        } catch {
-          await api.products.updateStock(item.productId, item.quantity);
-        }
-      }
-      
-      returnDoc.status = 'cancelled';
-      await saveSupplierReturn(returnDoc);
+      await cancelSupplierReturnOnServer(returnDoc);
       await afterSupplierReturnMutation({
         invoiceId: returnDoc.purchaseOrderId,
         branchId: returnDoc.branchId,

@@ -16,8 +16,8 @@ test.describe('Chart of accounts + journal E2E', () => {
   test('create account and post balanced manual journal entry', async ({ page, request }) => {
     test.setTimeout(120_000);
     const auth = await loginApi(request);
-    const accountCode = `79${Date.now().toString().slice(-5)}`;
-    const accountName = `E2E Expense ${accountCode}`;
+    const typedCode = `79${Date.now().toString().slice(-6)}`;
+    const accountName = `E2E Expense ${typedCode}`;
     const journalDescription = `E2E journal ${Date.now().toString(36).slice(-6)}`;
     const amount = 2500;
 
@@ -30,15 +30,18 @@ test.describe('Chart of accounts + journal E2E', () => {
     await openChartNewAccountDialog(page);
     const coaDialog = page.getByRole('dialog', { name: /new account|nova conta/i });
     await expect(coaDialog).toBeVisible();
-    await coaDialog.getByPlaceholder(/451/).fill(accountCode);
+    await coaDialog.getByPlaceholder(/451/).fill(typedCode);
     await coaDialog.getByPlaceholder(/caixa/i).fill(accountName);
     await coaDialog.getByRole('combobox').filter({ hasText: /asset|ativo/i }).click();
     await page.getByRole('option', { name: /^(expense|despesa)$/i }).click();
     await coaDialog.getByRole('button', { name: /^(save|guardar)$/i }).click();
     await expect(page.getByText(/account created|conta criada/i)).toBeVisible({ timeout: 15_000 });
 
+    // The server may give the leaf the next free number under its group.
     const accounts = await fetchChartOfAccounts(request, auth);
-    expect(accounts.some((a: { code?: string }) => a.code === accountCode)).toBeTruthy();
+    const created = accounts.find((a: { name?: string; code?: string }) => a.name === accountName);
+    expect(created?.code).toBeTruthy();
+    const accountCode = String(created?.code);
 
     await syncChartOfAccountsToPage(page, request, auth);
     await page.goto('/journals');

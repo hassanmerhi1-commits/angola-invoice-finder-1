@@ -1,5 +1,7 @@
 // SAF-T AO XML Export — uses unified generator
 const express = require('express');
+const { requireAuth } = require('../middleware/requireAuth');
+const { requirePermission } = require('../middleware/requirePermission');
 const { generateSaft } = require('../saft/saftGenerator');
 const { saftToXml, buildSaftFilename } = require('../saft/saftXmlSerializer');
 
@@ -19,7 +21,7 @@ module.exports = function saftXmlRouter() {
     };
   }
 
-  router.get('/download', async (req, res) => {
+  router.get('/download', requireAuth, requirePermission('saft_export'), async (req, res) => {
     try {
       const { saft, company, period } = await generateSaft(parseOptions(req));
       const xml = saftToXml(saft);
@@ -34,7 +36,7 @@ module.exports = function saftXmlRouter() {
     }
   });
 
-  router.post('/download', async (req, res) => {
+  router.post('/download', requireAuth, requirePermission('saft_export'), async (req, res) => {
     try {
       const { saft, company, period } = await generateSaft(parseOptions(req));
       const xml = saftToXml(saft);

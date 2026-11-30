@@ -32,30 +32,25 @@ describe('close deleted leaf code gap', () => {
     const journalId = randomUUID();
 
     await harness.withClient(async (client) => {
-      const existingParent = await client.query(
-        `SELECT id FROM chart_of_accounts WHERE code = '111' LIMIT 1`,
-      );
-      const landId = existingParent.rows?.[0]?.id || parentId;
-      if (!existingParent.rows?.[0]) {
-        await client.query(
-          `INSERT INTO chart_of_accounts
-             (id, code, name, account_type, account_nature, parent_id, level, is_header, is_active)
-           VALUES ($1, '111', 'Land', 'asset', 'debit', NULL, 2, 1, 1)`,
-          [parentId],
-        );
-      }
+      const landId = parentId;
       await client.query(
         `INSERT INTO chart_of_accounts
            (id, code, name, account_type, account_nature, parent_id, level, is_header, is_active)
-         VALUES ($1, '1111', 'Group', 'asset', 'debit', $2, 3, 1, 1)`,
+         VALUES ($1, '916', 'Land', 'asset', 'debit', NULL, 2, 1, 1)`,
+        [parentId],
+      );
+      await client.query(
+        `INSERT INTO chart_of_accounts
+           (id, code, name, account_type, account_nature, parent_id, level, is_header, is_active)
+         VALUES ($1, '9161', 'Group', 'asset', 'debit', $2, 3, 1, 1)`,
         [otherParentId, landId],
       );
       const leaves = [
-        [keepId, '11100001', 'First', landId],
-        [deletedId, '11100002', 'Second', landId],
-        [thirdId, '11100003', 'Third', landId],
-        [fourthId, '11100004', 'Fourth', landId],
-        [otherLeafId, '11110001', 'Other group', otherParentId],
+        [keepId, '91600001', 'First', landId],
+        [deletedId, '91600002', 'Second', landId],
+        [thirdId, '91600003', 'Third', landId],
+        [fourthId, '91600004', 'Fourth', landId],
+        [otherLeafId, '91610001', 'Other group', otherParentId],
       ];
       for (const [id, code, name, parent] of leaves) {
         await client.query(
@@ -72,17 +67,17 @@ describe('close deleted leaf code gap', () => {
       );
       await client.query(
         `INSERT INTO journal_entry_lines (id, journal_entry_id, account_id, debit_amount, credit_amount)
-         VALUES ($1, $2, '11100003', 10, 0)`,
+         VALUES ($1, $2, '91600003', 10, 0)`,
         [randomUUID(), journalId],
       );
 
       const moved = await closeDeletedLeafCodeGap(client, {
         id: deletedId,
-        code: '11100002',
+        code: '91600002',
         parent_id: landId,
         is_header: false,
       });
-      assert.deepEqual(moved.map((row) => row.newCode), ['11100002', '11100003']);
+      assert.deepEqual(moved.map((row) => row.newCode), ['91600002', '91600003']);
     });
 
     const rows = await harness.db.query(
@@ -90,17 +85,17 @@ describe('close deleted leaf code gap', () => {
       [keepId, deletedId, thirdId, fourthId, otherLeafId],
     );
     const byId = new Map(rows.rows.map((row) => [row.id, row.code]));
-    assert.equal(byId.get(keepId), '11100001');
-    assert.equal(byId.get(thirdId), '11100002');
-    assert.equal(byId.get(fourthId), '11100003');
-    assert.equal(byId.get(otherLeafId), '11110001');
-    assert.notEqual(byId.get(deletedId), '11100002');
+    assert.equal(byId.get(keepId), '91600001');
+    assert.equal(byId.get(thirdId), '91600002');
+    assert.equal(byId.get(fourthId), '91600003');
+    assert.equal(byId.get(otherLeafId), '91610001');
+    assert.notEqual(byId.get(deletedId), '91600002');
 
     const line = await harness.db.query(
       'SELECT account_id FROM journal_entry_lines WHERE journal_entry_id = $1',
       [journalId],
     );
-    assert.equal(String(line.rows[0].account_id), '11100002');
+    assert.equal(String(line.rows[0].account_id), '91600002');
   });
 
   it('packs existing holes so 00005 is followed by the next account, on every parent', async () => {
@@ -270,7 +265,7 @@ describe('close deleted leaf code gap', () => {
         if (/information_schema\.columns/i.test(text)) {
           return { rows: [{ data_type: 'uuid' }] };
         }
-        if (/SELECT id, code, parent_id/i.test(text)) {
+        if (/^SELECT id, code, .*FROM chart_of_accounts/i.test(text)) {
           return {
             rows: [
               { id: parentId, code: '311', parent_id: null, is_header: true, is_active: true },
@@ -285,7 +280,7 @@ describe('close deleted leaf code gap', () => {
           codes.set(params[1], params[0]);
           return { rows: [] };
         }
-        if (/UPDATE (purchase_invoices|bank_accounts|expenses)/i.test(text)) {
+        if (/UPDATE (purchase_invoices|bank_accounts|expenses|caixas|branches)/i.test(text)) {
           return { rows: [] };
         }
         throw new Error(`unexpected sql: ${text}`);

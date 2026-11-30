@@ -3,7 +3,12 @@ const express = require('express');
 const db = require('../db');
 const { requireAuth } = require('../middleware/requireAuth');
 const { requirePermission } = require('../middleware/requirePermission');
-const { attachUserBranchScope, resolveListBranchId, resolveWriteBranchId } = require('../middleware/branchScope');
+const {
+  attachUserBranchScope,
+  resolveListBranchId,
+  resolveWriteBranchId,
+  isForeignBranch,
+} = require('../middleware/branchScope');
 const { logFiscalEventFromReq } = require('../lib/fiscalAudit');
 const { dateRangeSql } = require('../lib/dateRangeFilter');
 const { buildRecordBranchFilter } = require('../lib/branchIdMatch');
@@ -148,6 +153,18 @@ function fiscalWriteBranchId(req) {
   return resolveWriteBranchId(req.branchScope, requested) || requested || null;
 }
 
+/** A city-locked user may only correct that city's invoices. */
+async function assertOriginalSaleInScope(client, req) {
+  const saleId = req.body?.originalInvoiceId;
+  if (!saleId || !req.branchScope?.forceBranchId) return;
+  const owner = await client.query('SELECT branch_id FROM sales WHERE id = $1 LIMIT 1', [saleId]);
+  if (owner.rows[0] && isForeignBranch(req.branchScope, owner.rows[0].branch_id)) {
+    const err = new Error('Fatura original de outra filial');
+    err.status = 403;
+    throw err;
+  }
+}
+
 module.exports = function fiscalDocumentsRouter(broadcastTable) {
   const router = express.Router();
   router.use(attachUserBranchScope);
@@ -205,10 +222,11 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
+      await assertOriginalSaleInScope(client, req);
       const body = {
         ...req.body,
-        issuedBy: req.body.issuedBy || req.user.id,
-        issuedByName: req.body.issuedByName || req.user.name,
+        issuedBy: req.user?.id || req.body.issuedBy,
+        issuedByName: req.user?.name || req.body.issuedByName,
         branchId: fiscalWriteBranchId(req),
       };
       const note = await processCreditNote(client, body);
@@ -260,7 +278,7 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
       if (isSequenceUnavailableError(err)) {
         return res.status(409).json({ error: err.message, code: DOCUMENT_SEQUENCE_UNAVAILABLE });
       }
-      res.status(400).json({ error: err.message || 'Failed to create credit note' });
+      res.status(err.status === 403 ? 403 : 400).json({ error: err.message || 'Failed to create credit note' });
     } finally {
       client.release();
     }
@@ -336,10 +354,11 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
+      await assertOriginalSaleInScope(client, req);
       const body = {
         ...req.body,
-        issuedBy: req.body.issuedBy || req.user.id,
-        issuedByName: req.body.issuedByName || req.user.name,
+        issuedBy: req.user?.id || req.body.issuedBy,
+        issuedByName: req.user?.name || req.body.issuedByName,
         branchId: fiscalWriteBranchId(req),
       };
       const note = await processDebitNote(client, body);
@@ -377,7 +396,7 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
       if (isSequenceUnavailableError(err)) {
         return res.status(409).json({ error: err.message, code: DOCUMENT_SEQUENCE_UNAVAILABLE });
       }
-      res.status(400).json({ error: err.message || 'Failed to create debit note' });
+      res.status(err.status === 403 ? 403 : 400).json({ error: err.message || 'Failed to create debit note' });
     } finally {
       client.release();
     }

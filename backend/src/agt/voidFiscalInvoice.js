@@ -63,6 +63,37 @@ async function voidFiscalInvoice(invoiceId, options = {}) {
   try {
     await client.query('BEGIN');
 
+    // A second press of Anular waits here, then sees the first void and stops.
+    const lockedRes = await client.query(
+      'SELECT status, fiscal_status FROM sales WHERE id = $1 FOR UPDATE',
+      [invoiceId],
+    );
+    const locked = lockedRes.rows[0];
+    if (!locked) throw new Error('Factura não encontrada');
+    if (String(locked.status || '').toLowerCase() === 'voided') {
+      throw new Error('Factura já está anulada');
+    }
+    if (String(locked.fiscal_status || 'issued') !== 'issued') {
+      throw new Error('Só é possível anular facturas emitidas');
+    }
+    const lockedNc = await client.query(
+      `SELECT id FROM credit_notes
+       WHERE original_invoice_id = $1 AND status IN ('issued', 'transmitted')
+       LIMIT 1`,
+      [invoiceId],
+    );
+    if (lockedNc.rows.length) {
+      throw new Error('Factura tem nota de crédito emitida — use a NC em vez de anular');
+    }
+    const priorVoid = await client.query(
+      `SELECT id FROM journal_entries
+       WHERE reference_type = 'void' AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT) LIMIT 1`,
+      [invoiceId],
+    );
+    if (priorVoid.rows.length) {
+      throw new Error('Factura já está anulada');
+    }
+
     const today = new Date().toISOString().split('T')[0];
     await validatePeriod(client, today);
 

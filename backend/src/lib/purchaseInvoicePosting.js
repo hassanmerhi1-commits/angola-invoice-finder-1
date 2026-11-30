@@ -755,8 +755,10 @@ async function postPurchaseInvoiceAccountingPhased(client, invInput, opts = {}) 
   } else if (journalLines.length === 0 && !result.journalEntryId && Number(inv.total || 0) > 0 && !linkedPo.skipPurchaseJournal) {
     throw new Error('Journal: invoice has no journal lines — nothing posted to chart of accounts');
   } else if (journalLines.length > 0) {
-    const treasury = await resolveFreightTreasuryGl(client, inv);
-    journalLines = applyFreightTreasuryToJournalLines(journalLines, treasury);
+    if (landing > 0) {
+      const treasury = await resolveFreightTreasuryGl(client, inv);
+      journalLines = applyFreightTreasuryToJournalLines(journalLines, treasury);
+    }
 
     const expectedSig = journalSignature(journalLines);
     let needsReplace = false;

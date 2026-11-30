@@ -9,7 +9,12 @@ const { logFiscalEventFromReq } = require('../lib/fiscalAudit');
 const { dateRangeSql } = require('../lib/dateRangeFilter');
 const { requireAuth } = require('../middleware/requireAuth');
 const { requirePermission } = require('../middleware/requirePermission');
-const { attachUserBranchScope, resolveListBranchId, resolveWriteBranchId } = require('../middleware/branchScope');
+const {
+  attachUserBranchScope,
+  resolveListBranchId,
+  resolveWriteBranchId,
+  isForeignBranch,
+} = require('../middleware/branchScope');
 
 function isRealSaftHash(hash) {
   const value = String(hash || '').trim();
@@ -19,6 +24,25 @@ function isRealSaftHash(hash) {
 function isPaymentMethodConstraintError(err) {
   const msg = String(err?.message || err || '');
   return /sales_payment_method_check|payment_method_check|violates check constraint.*payment_method/i.test(msg);
+}
+
+/** ALTER TABLE sales locks every till; do it once per process, not per credit sale. */
+let creditSchemaReady = null;
+function ensureCreditSaleSchemaOnce() {
+  if (!creditSchemaReady) {
+    creditSchemaReady = (async () => {
+      const { ensureSalesCreditPaymentMethod, ensureSalesClientIdColumn } = require('../lib/ensurePhaseSchema');
+      const { salesAllowsCreditPayment } = require('../lib/schemaChecks');
+      if (!(await salesAllowsCreditPayment(db))) {
+        await ensureSalesCreditPaymentMethod(db);
+      }
+      await ensureSalesClientIdColumn(db);
+    })().catch((err) => {
+      creditSchemaReady = null;
+      console.warn('[SALES] credit schema check:', err.message);
+    });
+  }
+  return creditSchemaReady;
 }
 
 async function repairCreditPaymentSchema() {
@@ -101,6 +125,7 @@ module.exports = function(broadcastTable) {
       const mergeExtra = (rows) => {
         const seen = new Set(sales.map((s) => String(s.id)));
         for (const row of rows || []) {
+          if (isForeignBranch(req.branchScope, row.branch_id)) continue;
           if (!seen.has(String(row.id))) {
             seen.add(String(row.id));
             sales.push(row);
@@ -243,9 +268,7 @@ module.exports = function(broadcastTable) {
     let attempt = 0;
     const isCredit = String(req.body?.paymentMethod || req.body?.payment_method || '').toLowerCase() === 'credit';
     if (isCredit && db.engine === 'postgres') {
-      const { ensureSalesCreditPaymentMethod, ensureSalesClientIdColumn } = require('../lib/ensurePhaseSchema');
-      await ensureSalesCreditPaymentMethod(db);
-      await ensureSalesClientIdColumn(db);
+      await ensureCreditSaleSchemaOnce();
     }
     try {
       for (;;) {
@@ -357,7 +380,9 @@ module.exports = function(broadcastTable) {
         [num],
       );
       const sale = saleRes.rows[0];
-      if (!sale) return res.status(404).json({ error: 'Sale not found' });
+      if (!sale || isForeignBranch(req.branchScope, sale.branch_id)) {
+        return res.status(404).json({ error: 'Sale not found' });
+      }
 
       const [oiRes, jeRes] = await Promise.all([
         db.query(
@@ -401,25 +426,28 @@ module.exports = function(broadcastTable) {
 
       // POS often prints before/while offline sync finishes — stub id is the
       // client_request_id, so resolve by id, invoice number, or client_request_id.
+      const forced = req.branchScope?.forceBranchId || null;
+      const branchSql = forced ? ' AND CAST(branch_id AS TEXT) = CAST($2 AS TEXT)' : '';
+      const withBranch = (value) => (forced ? [value, forced] : [value]);
       let result = await db.query(
         `UPDATE sales SET printed_at = COALESCE(printed_at, CURRENT_TIMESTAMP)
-         WHERE id = $1 RETURNING id, invoice_number, printed_at`,
-        [idOrKey],
+         WHERE id = $1${branchSql} RETURNING id, invoice_number, printed_at`,
+        withBranch(idOrKey),
       );
       if (!result.rows[0] && invoiceNo) {
         result = await db.query(
           `UPDATE sales SET printed_at = COALESCE(printed_at, CURRENT_TIMESTAMP)
-           WHERE UPPER(TRIM(invoice_number)) = UPPER(TRIM($1))
+           WHERE UPPER(TRIM(invoice_number)) = UPPER(TRIM($1))${branchSql}
            RETURNING id, invoice_number, printed_at`,
-          [invoiceNo],
+          withBranch(invoiceNo),
         );
       }
       if (!result.rows[0] && (crid || idOrKey)) {
         result = await db.query(
           `UPDATE sales SET printed_at = COALESCE(printed_at, CURRENT_TIMESTAMP)
-           WHERE client_request_id = $1
+           WHERE client_request_id = $1${branchSql}
            RETURNING id, invoice_number, printed_at`,
-          [crid || idOrKey],
+          withBranch(crid || idOrKey),
         );
       }
       if (!result.rows[0]) {
@@ -468,10 +496,10 @@ module.exports = function(broadcastTable) {
         return res.status(400).json({ error: 'dueDate is required' });
       }
       const existing = await db.query(
-        'SELECT id, fiscal_status FROM sales WHERE id = $1',
+        'SELECT id, fiscal_status, branch_id FROM sales WHERE id = $1',
         [req.params.id],
       );
-      if (!existing.rows.length) {
+      if (!existing.rows.length || isForeignBranch(req.branchScope, existing.rows[0].branch_id)) {
         return res.status(404).json({ error: 'Sale not found' });
       }
       if (String(existing.rows[0].fiscal_status || 'issued') === 'cancelled') {
@@ -558,7 +586,7 @@ module.exports = function(broadcastTable) {
         );
       }
       const sale = result.rows[0];
-      if (!sale) {
+      if (!sale || isForeignBranch(req.branchScope, sale.branch_id)) {
         return res.status(404).json({ error: 'Sale not found' });
       }
       const itemsResult = await db.query(
