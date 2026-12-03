@@ -53,10 +53,6 @@ function isAllowedOrigin(origin) {
     // Electron file://
     if (url.protocol === 'file:') return true;
 
-    // Lovable preview URLs (for development)
-    if (host.endsWith('.lovable.app')) return true;
-    if (host.endsWith('.lovableproject.com')) return true;
-
     return false;
   } catch {
     return false;

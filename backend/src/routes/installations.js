@@ -27,10 +27,12 @@ function syntheticSetupUser() {
 
 /**
  * Setup often runs before login (Electron) and may call via LAN IP, not loopback.
- * Allow: loopback, authenticated admin, or one-time bootstrap when no row exists yet.
- * After an installation exists, LAN anonymous register is blocked.
+ * Allow: loopback, authenticated admin, or one-time bootstrap when no installation
+ * row of any role exists yet. Once this server has an installation, LAN anonymous
+ * register is blocked (it would hand out this server's sync API key and could
+ * flip its role). Bootstrap callers never receive the API key.
  */
-function requireAdminOrSetupBootstrap(expectedRole) {
+function requireAdminOrSetupBootstrap() {
   return async (req, res, next) => {
     if (isLoopbackRequest(req)) {
       req.user = syntheticSetupUser();
@@ -51,10 +53,7 @@ function requireAdminOrSetupBootstrap(expectedRole) {
     }
 
     try {
-      const existing = await db.query(
-        `SELECT id FROM installations WHERE role = $1 LIMIT 1`,
-        [expectedRole],
-      );
+      const existing = await db.query(`SELECT id FROM installations LIMIT 1`);
       if (existing.rows.length === 0) {
         req.user = syntheticSetupUser();
         req.installationSetupTrusted = true;
@@ -73,7 +72,7 @@ function requireAdminOrSetupBootstrap(expectedRole) {
 }
 
 function mayReturnApiKey(req) {
-  return isLoopbackRequest(req) || req.user?.role === 'admin' || req.installationBootstrap === true;
+  return isLoopbackRequest(req) || (req.user?.role === 'admin' && req.user?.id !== 'system-setup');
 }
 
 module.exports = function installationsRouter() {
@@ -97,7 +96,7 @@ module.exports = function installationsRouter() {
     }
   });
 
-  router.post('/register-city', requireAdminOrSetupBootstrap('city_server'), async (req, res) => {
+  router.post('/register-city', requireAdminOrSetupBootstrap(), async (req, res) => {
     try {
       const { province, municipio, mainApiUrl, branchId, nodeRole } = req.body;
       const cityId = await upsertCityFromLocation(province, municipio);
@@ -140,7 +139,7 @@ module.exports = function installationsRouter() {
     }
   });
 
-  router.post('/register-main', requireAdminOrSetupBootstrap('main_server'), async (req, res) => {
+  router.post('/register-main', requireAdminOrSetupBootstrap(), async (req, res) => {
     try {
       const mainBranch = await db.query(
         `SELECT id FROM branches WHERE is_main = 1 OR is_main = true LIMIT 1`

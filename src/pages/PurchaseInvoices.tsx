@@ -863,8 +863,8 @@ function InvoiceViewPage({
     maximumFractionDigits: 2,
   });
   const previewQty = (value: number) => Number(value || 0).toLocaleString(uiLocale, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 3,
   });
   const previewIssueDate = new Date(invoice.date || invoice.createdAt || Date.now());
   const previewDueDate = new Date(invoice.paymentDate || invoice.date || Date.now());
@@ -888,8 +888,8 @@ function InvoiceViewPage({
       maximumFractionDigits: 2,
     });
     const qty = (value: number) => Number(value || 0).toLocaleString(uiLocale, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 3,
     });
     const supplierNo = String(invoice.supplierInvoiceNo || '').trim();
     const ourNo = String(invoice.invoiceNumber || '').trim();
