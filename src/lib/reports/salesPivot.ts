@@ -1,5 +1,6 @@
 import type { Sale } from '@/types/erp';
 import { normalizeProductSkuKey } from '@/lib/productDedupe';
+import { timestampLocalDate } from '@/lib/workingDayAccess';
 
 export type SalesGroupBy = 'item' | 'category' | 'customer' | 'supplier' | 'warehouse' | 'user' | 'month';
 
@@ -98,7 +99,7 @@ export function buildSalesPivot(
           key = sale.cashierId || label;
           break;
         case 'month':
-          label = String(sale.createdAt || '').slice(0, 7);
+          label = (timestampLocalDate(sale.createdAt) || String(sale.createdAt || '')).slice(0, 7);
           key = label;
           break;
         default:

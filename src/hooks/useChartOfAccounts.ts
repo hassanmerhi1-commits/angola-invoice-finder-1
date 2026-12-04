@@ -501,7 +501,7 @@ export function useChartOfAccounts(opts?: { enabled?: boolean }) {
   };
 }
 
-export function useBalanceSheet(asOf: string, previousAsOf?: string) {
+export function useBalanceSheet(asOf: string, previousAsOf?: string, branchId?: string) {
   const [rows, setRows] = useState<BalanceSheetAccountRow[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -514,7 +514,7 @@ export function useBalanceSheet(asOf: string, previousAsOf?: string) {
     }
     try {
       setIsLoading(true);
-      const response = await api.chartOfAccounts.getBalanceSheet(asOf, previousAsOf);
+      const response = await api.chartOfAccounts.getBalanceSheet(asOf, previousAsOf, branchId);
       if (response.error) throw new Error(response.error);
       setRows((response.data?.rows || []) as BalanceSheetAccountRow[]);
       setError(null);
@@ -525,7 +525,7 @@ export function useBalanceSheet(asOf: string, previousAsOf?: string) {
     } finally {
       setIsLoading(false);
     }
-  }, [asOf, previousAsOf]);
+  }, [asOf, previousAsOf, branchId]);
 
   useEffect(() => {
     fetchBalanceSheet();

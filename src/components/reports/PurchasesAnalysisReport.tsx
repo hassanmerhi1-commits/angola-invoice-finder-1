@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState, useCallback } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { useBranchScope } from '@/hooks/useBranchScope';
-import { useReportProducts } from '@/hooks/useReportProducts';
+import { useReportBranchId, useReportProducts } from '@/hooks/useReportProducts';
+import { isPurchaseInvoiceUnposted } from '@/lib/purchaseInvoiceDraft';
 import { ShoppingCart, Loader2, Truck, Package, Tags, Calendar } from 'lucide-react';
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { api } from '@/lib/api/client';
@@ -16,7 +16,6 @@ import { buildPurchasesPivot, type PurchasesPivotContext } from '@/lib/reports/p
 import PurchasesPivotView from '@/components/reports/PurchasesPivotView';
 import { ReportPicker, type ReportOption } from '@/components/reports/ReportPicker';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
-import { isPurchaseInvoiceUnposted } from '@/lib/purchaseInvoiceDraft';
 
 export default function PurchasesAnalysisReport({
   view,
@@ -27,7 +26,7 @@ export default function PurchasesAnalysisReport({
 } = {}) {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
-  const { apiBranchId } = useBranchScope();
+  const apiBranchId = useReportBranchId();
   const { lookup } = useReportProducts(apiBranchId);
   const { dateFrom, dateTo, setDateFrom, setDateTo, shared } = useSharedReportFilters();
   const [purchases, setPurchases] = useState<any[]>([]);
@@ -73,7 +72,11 @@ export default function PurchasesAnalysisReport({
       const d = raw ? String(raw).slice(0, 10) : '';
       return !!d && d >= dateFrom && d <= dateTo;
     };
-    return purchases.filter((p) => !isPurchaseInvoiceUnposted(p.status) && String(p.status || '') !== 'cancelled' && inRange(p.date || p.createdAt));
+    return purchases.filter((p) => {
+      if (isPurchaseInvoiceUnposted(p.status) || String(p.status || '') === 'cancelled') return false;
+      if (p.isPending === true || p.is_pending === true || p.is_pending === 1 || p.is_pending === '1') return false;
+      return inRange(p.date || p.createdAt);
+    });
   }, [purchases, dateFrom, dateTo]);
 
   const totals = useMemo(() => {

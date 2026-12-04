@@ -155,6 +155,7 @@ async function queryOpenItems(db, party, entityId, errors) {
             original_amount, remaining_amount, is_debit, status, created_at
      FROM open_items
      WHERE ${idKey('entity_id')} IN (${placeholders})
+       AND LOWER(COALESCE(status, '')) <> 'cleared'
      ORDER BY document_date ASC, created_at ASC`,
     keys,
     errors,
@@ -174,6 +175,7 @@ async function queryOpenItems(db, party, entityId, errors) {
             original_amount, remaining_amount, is_debit, status, created_at
      FROM open_items
      WHERE ${typeSql} AND ${idEq('entity_id')}
+       AND LOWER(COALESCE(status, '')) <> 'cleared'
      ORDER BY document_date ASC, created_at ASC`,
     [entityId],
     errors,

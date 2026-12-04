@@ -10,7 +10,7 @@ import SalesByProductReport from '@/components/reports/SalesByProductReport';
 import PivotReportView from '@/components/reports/PivotReportView';
 import { DailySalesDetailReport } from '@/components/reports/DailySalesDetailReport';
 import { buildSalesPivot } from '@/lib/reports/salesPivot';
-import { mergeNetReportSales } from '@/lib/reports/netSales';
+import { isAdjustmentRow, mergeNetReportSales } from '@/lib/reports/netSales';
 import { normalizePosPaymentMethod } from '@/lib/posShiftSales';
 import { useSalesPivotContext } from '@/components/reports/useSalesPivotContext';
 import { ReportPicker, type ReportOption } from '@/components/reports/ReportPicker';
@@ -66,15 +66,16 @@ export default function SalesAnalysisReport({
   }, [comparePrevious, previousPeriod, previousSales, creditNotes, debitNotes, reportBranchId]);
 
   const clientSummary = useMemo(() => {
-    const invoices = filteredSales.filter((s) => !String(s.id).startsWith('cn:'));
+    const invoices = filteredSales.filter((s) => !isAdjustmentRow(s.id));
     const totalRevenue = filteredSales.reduce((sum, s) => sum + s.total, 0);
     const totalTransactions = invoices.length;
     const totalItems = filteredSales.reduce((sum, s) => sum + s.items.reduce((is, i) => is + i.quantity, 0), 0);
     const totalTax = filteredSales.reduce((sum, s) => sum + s.taxAmount, 0);
     const avgTicket = totalTransactions > 0 ? totalRevenue / totalTransactions : 0;
+    // Payment strip nets credit notes; mixed stays out of cash/card/transfer.
     const pay = (method: string) =>
-      invoices
-        .filter((s) => normalizePosPaymentMethod(s.paymentMethod) === method)
+      filteredSales
+        .filter((s) => !String(s.id).startsWith('dn:') && normalizePosPaymentMethod(s.paymentMethod) === method)
         .reduce((sum, s) => sum + s.total, 0);
     const byPaymentMethod = { cash: pay('cash'), card: pay('card'), transfer: pay('transfer') };
     return { totalRevenue, totalTransactions, totalItems, totalTax, avgTicket, byPaymentMethod };

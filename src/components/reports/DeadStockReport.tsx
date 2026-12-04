@@ -59,11 +59,12 @@ export default function DeadStockReport() {
       .filter((p) => p.isActive !== false && Number(p.stock) > 0)
       .map((p) => {
         const minStock = Number(p.minStock) || 0;
-        const belowMin = minStock > 0 && Number(p.stock) <= minStock;
+        // Low stock is a reorder signal, not dead stock. Dead = sitting on the shelf with no sales.
         const lastSale = lastSaleBySku.get(normalizeProductSkuKey(p.sku));
         const noSale90d = !lastSale || lastSale < cutoffKey;
-        if (!belowMin && !noSale90d) return null;
-        const reason: DeadReason = belowMin && noSale90d ? 'both' : belowMin ? 'belowMin' : 'noSale90d';
+        if (!noSale90d) return null;
+        const belowMin = minStock > 0 && Number(p.stock) <= minStock;
+        const reason: DeadReason = belowMin ? 'both' : 'noSale90d';
         const unitCost = reportUnitCost(p);
         return {
           id: p.id,

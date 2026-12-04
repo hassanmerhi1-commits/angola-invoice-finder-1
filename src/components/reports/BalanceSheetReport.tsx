@@ -69,12 +69,12 @@ export default function BalanceSheetReport() {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
   const filters = useSharedReportFilters();
-  const { dateTo, setDateTo, shared } = filters;
+  const { dateTo, setDateTo, shared, apiBranchId } = filters;
   const [localDate, setLocalDate] = useState(() => new Date().toISOString().split('T')[0]);
   const reportDate = shared ? dateTo : localDate;
   const setReportDate = shared ? setDateTo : setLocalDate;
   const previousAsOf = useMemo(() => previousYearDate(reportDate), [reportDate]);
-  const { rows, isLoading, error, refetch } = useBalanceSheet(reportDate, previousAsOf);
+  const { rows, isLoading, error, refetch } = useBalanceSheet(reportDate, previousAsOf, apiBranchId || undefined);
 
   const { assets, liabilitiesAndEquity, metrics, hasData } = useMemo(() => {
     const netResultCurrent = sumType(rows, 'revenue', 'current_balance') - sumType(rows, 'expense', 'current_balance');

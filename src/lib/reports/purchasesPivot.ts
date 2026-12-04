@@ -69,23 +69,35 @@ export function buildPurchasesPivot(
       return;
     }
 
-    // product / category — line level
-    lines.forEach((l) => {
-      const name = String(l.productName || l.description || l.name || '').trim();
-      const qty = lineQty(l);
-      const total = lineAmount(l);
-      const sku = String(l.productCode || l.product_code || l.sku || '').trim();
+    // product / category — line level; spread freight so tabs match invoice total
+    const freight = Number(inv.freightCost ?? inv.freight_cost ?? 0)
+      + Number(inv.freightOtherCosts ?? inv.freight_other_costs ?? 0);
+    const usable = lines.map((l) => {
+      const name = String(l.productName || l.description || l.name || l.productCode || l.sku || '').trim()
+        || String(l.productId || '').trim();
+      return { l, name, qty: lineQty(l), total: lineAmount(l) };
+    }).filter((row) => row.name);
+    const linesBase = usable.reduce((s, row) => s + row.total, 0);
+    usable.forEach((row, index) => {
+      const share = freight <= 0 || linesBase <= 0
+        ? 0
+        : index === usable.length - 1
+          ? freight - usable.slice(0, -1).reduce((s, r) => {
+              return s + Math.round(((r.total / linesBase) * freight) * 100) / 100;
+            }, 0)
+          : Math.round(((row.total / linesBase) * freight) * 100) / 100;
+      const total = row.total + share;
+      const sku = String(row.l.productCode || row.l.product_code || row.l.sku || '').trim();
       if (groupBy === 'product') {
-        if (!name) return;
-        const key = normalizeProductSkuKey(sku) || String(l.productId || name.toLowerCase());
-        bump(key, name, qty, total, invoiceId);
+        const key = normalizeProductSkuKey(sku) || String(row.l.productId || row.name.toLowerCase());
+        bump(key, row.name, row.qty, total, invoiceId);
       } else {
         const cat = ctx.productCategory(
-          l.productId ? String(l.productId) : undefined,
+          row.l.productId ? String(row.l.productId) : undefined,
           ctx.labels.noCategory,
           sku || undefined,
         );
-        bump(cat, cat, qty, total, invoiceId);
+        bump(cat, cat, row.qty, total, invoiceId);
       }
     });
   });

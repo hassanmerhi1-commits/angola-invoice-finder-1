@@ -6,14 +6,22 @@ import { Badge } from '@/components/ui/badge';
 import { Download, Clock, Loader2, Wrench } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { isDemoMode } from '@/lib/api/config';
-import { format, differenceInDays, parseISO } from 'date-fns';
-import { pt } from 'date-fns/locale';
+import { format } from 'date-fns';
 import { exportReportExcel } from '@/lib/reportExport';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
 import { ReportStockStatus } from '@/components/reports/ReportStockStatus';
+import { localISODate } from '@/lib/workingDayAccess';
+
+/** Calendar-day difference (YYYY-MM-DD) — avoids UTC midnight off-by-one. */
+function calendarDaysBetween(fromYmd: string, toYmd: string): number {
+  const [fy, fm, fd] = fromYmd.split('-').map(Number);
+  const [ty, tm, td] = toYmd.split('-').map(Number);
+  if (![fy, fm, fd, ty, tm, td].every((n) => Number.isFinite(n))) return 0;
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86400000);
+}
 
 interface AgingEntry {
   clientId: string;
@@ -38,7 +46,8 @@ export default function AccountsReceivableReport() {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
   const { apiBranchId, dateTo, shared } = useSharedReportFilters();
-  const asOf = shared ? dateTo : format(new Date(), 'yyyy-MM-dd');
+  const asOf = shared ? dateTo : localISODate();
+  const today = localISODate();
   const [expandedClient, setExpandedClient] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [repairing, setRepairing] = useState(false);
@@ -106,14 +115,13 @@ export default function AccountsReceivableReport() {
   };
 
   const agingReport = useMemo((): AgingEntry[] => {
-    const asOfDate = parseISO(asOf);
     const byClient: Record<string, AgingEntry> = {};
 
     for (const row of lines) {
       const clientId = String(row.entity_id || '');
       if (!clientId) continue;
       const amount = Number(row.remaining_amount || 0);
-      if (amount <= 0.001) continue;
+      if (Math.abs(amount) <= 0.001) continue;
 
       const docDate = String(row.document_date || '').slice(0, 10) || asOf;
       if (docDate > asOf) continue;
@@ -135,8 +143,7 @@ export default function AccountsReceivableReport() {
       const entry = byClient[clientId];
       const dueRaw = row.due_date || row.dueDate || docDate;
       const dueDate = String(dueRaw).slice(0, 10);
-      const rawDays = differenceInDays(asOfDate, parseISO(dueDate));
-      const daysOverdue = Number.isFinite(rawDays) ? Math.max(0, rawDays) : 0;
+      const daysOverdue = Math.max(0, calendarDaysBetween(dueDate, asOf));
 
       if (daysOverdue <= 30) entry.current += amount;
       else if (daysOverdue <= 60) entry.days30 += amount;
@@ -154,7 +161,7 @@ export default function AccountsReceivableReport() {
     }
 
     return Object.values(byClient)
-      .filter((e) => e.total > 0.001)
+      .filter((e) => Math.abs(e.total) > 0.001)
       .sort((a, b) => b.total - a.total);
   }, [lines, asOf]);
 
@@ -246,7 +253,9 @@ export default function AccountsReceivableReport() {
                 {t.reportsUi.receivablesTitle}
               </CardTitle>
               <CardDescription>
-                {t.reportsUi.receivablesApiDesc} {t.reportsCenterUi.agingAsOfHint} {t.reportsCenterUi.asOfDate.replace('{date}', asOf)}
+                {t.reportsUi.receivablesApiDesc} {t.reportsCenterUi.agingCurrentBalancesHint}{' '}
+                {t.reportsCenterUi.agingAsOfHint} {t.reportsCenterUi.asOfDate.replace('{date}', asOf)}
+                {asOf !== today ? ` (${t.reportsCenterUi.agingBalancesAsOfToday.replace('{date}', today)})` : ''}
               </CardDescription>
             </div>
             <div className="flex gap-2">

@@ -38,7 +38,7 @@ function branchOnMovement(params) {
   if (!params.branchId) return { sql: '', params };
   const next = params.params.length + 1;
   return {
-    sql: ` AND (sm.warehouse_id = $${next} OR p.branch_id = $${next})`,
+    sql: ` AND sm.warehouse_id = $${next}`,
     params: [...params.params, params.branchId],
   };
 }
@@ -87,9 +87,12 @@ async function buildMonthControl({ dateFrom, dateTo, branchId }) {
   const opening = await stockValue(beforeStart('sm.created_at'), [dateFrom], branchId);
   const closing = await stockValue(upToEnd('sm.created_at'), range, branchId);
 
+  const purchaseDay = db.engine === 'postgres'
+    ? `COALESCE(date, (created_at AT TIME ZONE 'Africa/Luanda')::date)`
+    : `COALESCE(date(date), date(created_at))`;
   const postedPurchase = `LOWER(COALESCE(status, 'confirmed')) NOT IN ('draft', 'pending', 'cancelled', 'canceled', 'void', 'voided')
        AND (is_pending IS NULL OR CAST(is_pending AS TEXT) IN ('0', 'false', 'f'))
-       AND "date" >= $1 AND "date" <= $2${branchSql}`;
+       AND ${purchaseDay} >= $1 AND ${purchaseDay} <= $2${branchSql}`;
 
   const purchasesGross = await scalar(
     `SELECT COALESCE(SUM(COALESCE(subtotal, 0) + COALESCE(iva_total, 0)), 0) AS value
@@ -173,11 +176,21 @@ async function buildMonthControl({ dateFrom, dateTo, branchId }) {
 
   const moveBranch = branchOnMovement({ branchId, params: range });
   const cogs = await scalar(
-    `SELECT COALESCE(SUM(sm.quantity * ${COST}), 0) AS value
+    `SELECT COALESCE(SUM(
+        CASE
+          WHEN sm.movement_type = 'OUT' AND sm.reference_type = 'sale'
+            THEN sm.quantity * ${COST}
+          WHEN sm.movement_type = 'IN' AND sm.reference_type IN ('sale_return', 'credit_note')
+            THEN -sm.quantity * ${COST}
+          ELSE 0
+        END
+      ), 0) AS value
      FROM stock_movements sm
      LEFT JOIN products p ON p.id = sm.product_id
-     WHERE sm.movement_type = 'OUT'
-       AND sm.reference_type = 'sale'
+     WHERE (
+         (sm.movement_type = 'OUT' AND sm.reference_type = 'sale')
+         OR (sm.movement_type = 'IN' AND sm.reference_type IN ('sale_return', 'credit_note'))
+       )
        AND ${inRange('sm.created_at')}${moveBranch.sql}`,
     moveBranch.params,
   );
@@ -210,6 +223,7 @@ async function buildMonthControl({ dateFrom, dateTo, branchId }) {
     rangeBranch,
   );
 
+  // Transfer items have no stored unit_cost column yet — use product cost.
   const transferOut = await rowsOf(
     `SELECT COALESCE(NULLIF(TRIM(st.to_branch_name), ''), st.to_branch_id, '') AS city,
             COALESCE(SUM(sti.quantity * ${PRODUCT_COST}), 0) AS value

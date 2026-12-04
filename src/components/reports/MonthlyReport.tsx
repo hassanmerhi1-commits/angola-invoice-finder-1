@@ -20,6 +20,7 @@ import { useReportSales } from '@/hooks/useReportSales';
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { useReportExportMeta } from '@/hooks/useReportExportMeta';
 import { isPurchaseInvoiceUnposted } from '@/lib/purchaseInvoiceDraft';
+import { timestampLocalDate } from '@/lib/workingDayAccess';
 
 function escapeHtml(value: string): string {
   return String(value ?? '')
@@ -96,7 +97,7 @@ export default function MonthlyReport() {
     }, debitNotes);
 
     netSales.forEach((s) => {
-      const month = String(s.createdAt || '').slice(0, 7);
+        const month = (timestampLocalDate(s.createdAt) || String(s.createdAt || '')).slice(0, 7);
       if (!month) return;
       const row = get(month);
       row.sales += Number(s.subtotal || 0);
@@ -112,7 +113,8 @@ export default function MonthlyReport() {
         const month = String(p.date || p.createdAt || '').slice(0, 7);
         if (!month) return;
         const row = get(month);
-        row.purchases += Number(p.total || 0);
+        // Same basis as sales (ex-VAT). Freight stays out of this column.
+        row.purchases += Number(p.subtotal || 0);
         map.set(month, row);
       });
 

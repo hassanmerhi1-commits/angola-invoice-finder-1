@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -6,73 +6,73 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { useBranchScope } from '@/hooks/useBranchScope';
 import { useClients } from '@/hooks/useERP';
-import { useReportSales } from '@/hooks/useReportSales';
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
-import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
 import { Download, Printer, FileText, Search, FileDown } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { useTranslation } from '@/i18n';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
 import { api } from '@/lib/api/client';
-import { loadAllPages } from '@/lib/reports/loadAllPages';
-import { isGenericPartyName, isPlaceholderNif } from '@/lib/accountStatement';
+import {
+  buildAccountStatement,
+  statementHasDocuments,
+  unwrapList,
+  type AccountStatementMovement,
+} from '@/lib/accountStatement';
 import { buildReportHtml, escapeHtml, exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 
-interface StatementEntry {
-  id: string;
-  date: string;
-  type: 'invoice' | 'payment' | 'credit_note' | 'debit_note';
-  reference: string;
-  description: string;
-  debit: number;
-  credit: number;
-  balance: number;
+function typeBadge(type: AccountStatementMovement['type']): string {
+  if (type === 'invoice') return 'FT';
+  if (type === 'receipt' || type === 'payment') return 'REC';
+  if (type === 'credit_note') return 'NC';
+  if (type === 'debit_note') return 'ND';
+  if (type === 'opening') return 'AB';
+  return '—';
 }
 
-function matchesClient(
-  opts: {
-    clientId?: string;
-    customerNif?: string;
-    customerName?: string;
-  },
-  client: { id: string; nif: string; name: string } | undefined,
-) {
-  if (!client) return false;
-  if (opts.clientId && opts.clientId === client.id) return true;
-  if (
-    client.nif && opts.customerNif && opts.customerNif === client.nif
-    && !isPlaceholderNif(client.nif)
-  ) return true;
-  if (
-    client.name && opts.customerName && opts.customerName === client.name
-    && !isGenericPartyName(client.name)
-  ) return true;
-  return false;
+function typeLabel(
+  type: AccountStatementMovement['type'],
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (type === 'invoice') return t.reportsUi.invoice;
+  if (type === 'receipt' || type === 'payment') return t.reportsUi.payment;
+  if (type === 'credit_note') return t.reportsUi.creditNote;
+  if (type === 'debit_note') return t.reportsUi.debitNote;
+  if (type === 'opening') return t.reportsUi.openingBalance ?? 'Saldo inicial';
+  return type;
 }
 
 export default function ClientStatementReport() {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
-  const { apiBranchId } = useBranchScope();
   const { clients } = useClients();
-  const { sales } = useReportSales();
   const { dateFrom, dateTo, setDateFrom, setDateTo, shared } = useSharedReportFilters();
 
-  const [selectedClient, setSelectedClient] = useState<string>('');
+  const [selectedClient, setSelectedClient] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [receipts, setReceipts] = useState<any[]>([]);
-  const [activeParties, setActiveParties] = useState<Array<{
-    id: string;
-    name: string;
-    nif: string;
-    currentBalance?: number;
-    contactPerson?: string;
-    paymentTerms?: string;
-  }>>([]);
+  const [activeParties, setActiveParties] = useState<Array<{ id: string; name: string; nif: string }>>([]);
+  const [lines, setLines] = useState<AccountStatementMovement[]>([]);
+  const [openingBalance, setOpeningBalance] = useState(0);
+  const [periodDebit, setPeriodDebit] = useState(0);
+  const [periodCredit, setPeriodCredit] = useState(0);
+  const [closingBalance, setClosingBalance] = useState(0);
+  const [loading, setLoading] = useState(false);
 
-  const { creditNotes, debitNotes } = useReportCreditNotes(apiBranchId, { dateFrom, dateTo });
+  const labels = useMemo(() => ({
+    invoice: t.reportsUi.invoice,
+    purchase: t.reportsUi.purchaseInvoice ?? 'FC',
+    receipt: t.reportsUi.payment,
+    payment: t.reportsUi.payment,
+    creditNote: t.reportsUi.creditNote,
+    debitNote: t.reportsUi.debitNote,
+    advance: t.reportsUi.advance ?? 'Adiantamento',
+    openingBalance: t.reportsUi.openingBalance ?? 'Saldo inicial',
+    paymentWithMethod: t.supplierStatementUi?.paymentWithMethod ?? '{method}',
+    methodCash: t.chartsUi?.methodCash ?? 'Cash',
+    methodCard: t.chartsUi?.methodCard ?? 'Card',
+    methodTransfer: t.chartsUi?.methodTransfer ?? 'Transfer',
+    methodCheque: t.supplierStatementUi?.methodCheque ?? 'Cheque',
+  }), [t]);
 
   const selectedClientData = useMemo(() => {
     return clients.find((c) => c.id === selectedClient)
@@ -97,232 +97,98 @@ export default function ClientStatementReport() {
     };
   }, []);
 
+  const loadStatement = useCallback(async (clientId: string) => {
+    setLoading(true);
+    try {
+      const res = await api.payments.statement('customer', clientId);
+      let payload = res.data;
+      if (!statementHasDocuments(payload)) {
+        const [oiRes, payRes] = await Promise.all([
+          api.payments.openItems('customer', clientId),
+          api.payments.list({ entityType: 'customer', entityId: clientId, limit: 5000 }),
+        ]);
+        payload = {
+          ...(payload && typeof payload === 'object' ? payload : {}),
+          openItems: unwrapList(oiRes.data),
+          payments: unwrapList(payRes.data),
+        };
+      }
+      const built = buildAccountStatement({
+        party: 'customer',
+        dateFrom,
+        dateTo,
+        payload,
+        labels,
+      });
+      setLines(built.lines);
+      setOpeningBalance(built.openingBalance);
+      setPeriodDebit(built.periodDebit);
+      setPeriodCredit(built.periodCredit);
+      setClosingBalance(built.closingBalance);
+    } catch (e) {
+      console.error('[ClientStatementReport] load failed:', e);
+      setLines([]);
+      setOpeningBalance(0);
+      setPeriodDebit(0);
+      setPeriodCredit(0);
+      setClosingBalance(0);
+    } finally {
+      setLoading(false);
+    }
+  }, [dateFrom, dateTo, labels]);
+
   useEffect(() => {
     if (!selectedClient) {
-      setReceipts([]);
+      setLines([]);
+      setOpeningBalance(0);
+      setPeriodDebit(0);
+      setPeriodCredit(0);
+      setClosingBalance(0);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      const page = await loadAllPages((offset, limit) =>
-        api.payments.list({
-          entityType: 'customer',
-          entityId: selectedClient,
-          branchId: apiBranchId || undefined,
-          limit,
-          offset,
-        }).then((res) => (Array.isArray(res.data) ? res.data : [])),
-      );
-      if (!cancelled) setReceipts(page.rows);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedClient, apiBranchId]);
-
-  const statementEntries = useMemo((): StatementEntry[] => {
-    if (!selectedClient || !selectedClientData) return [];
-
-    const raw: Omit<StatementEntry, 'balance'>[] = [];
-
-    for (const sale of sales) {
-      if (sale.status === 'voided') continue;
-      const saleDate = String(sale.createdAt || '').slice(0, 10);
-      if (saleDate < dateFrom || saleDate > dateTo) continue;
-      if (
-        !matchesClient(
-          { clientId: sale.clientId, customerNif: sale.customerNif, customerName: sale.customerName },
-          selectedClientData,
-        )
-      ) {
-        continue;
-      }
-      const isOnAccount = sale.paymentMethod === 'credit';
-      const debit = Number(sale.total || 0);
-      const credit = isOnAccount ? 0 : Number(sale.amountPaid || 0) >= debit ? debit : 0;
-      raw.push({
-        id: sale.id,
-        date: sale.createdAt,
-        type: 'invoice',
-        reference: sale.invoiceNumber,
-        description: `${t.reportsUi.invoice} — ${sale.items?.length || 0} item(s)`,
-        debit,
-        credit,
-      });
-    }
-
-    for (const note of creditNotes) {
-      if (String(note.status) !== 'issued' && String(note.status) !== 'transmitted') continue;
-      const noteDate = String(note.issuedAt || note.createdAt || '').slice(0, 10);
-      if (noteDate < dateFrom || noteDate > dateTo) continue;
-      let matched = matchesClient(
-        { customerNif: note.customerNif, customerName: note.customerName },
-        selectedClientData,
-      );
-      if (!matched && !note.customerNif && !note.customerName) {
-        const orig = sales.find((s) => s.id === note.originalInvoiceId);
-        matched = !!(
-          orig &&
-          matchesClient(
-            { clientId: orig.clientId, customerNif: orig.customerNif, customerName: orig.customerName },
-            selectedClientData,
-          )
-        );
-      }
-      if (!matched) continue;
-      const amount = Number(note.total || 0);
-      raw.push({
-        id: note.id,
-        date: note.issuedAt || note.createdAt,
-        type: 'credit_note',
-        reference: note.documentNumber,
-        description: `${t.reportsUi.creditNote} — ${note.originalInvoiceNumber || ''}`.trim(),
-        debit: 0,
-        credit: amount,
-      });
-    }
-
-    for (const note of debitNotes) {
-      if (String(note.status) !== 'issued' && String(note.status) !== 'transmitted') continue;
-      const noteDate = String(note.issuedAt || note.createdAt || '').slice(0, 10);
-      if (noteDate < dateFrom || noteDate > dateTo) continue;
-      let matched = matchesClient(
-        { customerNif: note.customerNif, customerName: note.customerName },
-        selectedClientData,
-      );
-      if (!matched && !note.customerNif && !note.customerName && note.originalInvoiceId) {
-        const orig = sales.find((s) => s.id === note.originalInvoiceId);
-        matched = !!(
-          orig &&
-          matchesClient(
-            { clientId: orig.clientId, customerNif: orig.customerNif, customerName: orig.customerName },
-            selectedClientData,
-          )
-        );
-      }
-      if (!matched) continue;
-      raw.push({
-        id: note.id,
-        date: note.issuedAt || note.createdAt,
-        type: 'debit_note',
-        reference: note.documentNumber,
-        description: `${t.reportsUi.debitNote} — ${note.originalInvoiceNumber || ''}`.trim(),
-        debit: Number(note.total || 0),
-        credit: 0,
-      });
-    }
-
-    for (const pay of receipts) {
-      const pType = String(pay.payment_type || pay.paymentType || '').toLowerCase();
-      if (pType && pType !== 'receipt' && !pType.startsWith('rec')) continue;
-      const payDate = String(pay.created_at || pay.createdAt || '').slice(0, 10);
-      if (payDate < dateFrom || payDate > dateTo) continue;
-      const amount = Number(pay.amount || 0);
-      if (amount <= 0) continue;
-      raw.push({
-        id: String(pay.id),
-        date: pay.created_at || pay.createdAt,
-        type: 'payment',
-        reference: String(pay.payment_number || pay.paymentNumber || ''),
-        description: t.reportsUi.payment,
-        debit: 0,
-        credit: amount,
-      });
-    }
-
-    raw.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-    const periodNet = raw.reduce((s, e) => s + e.debit - e.credit, 0);
-    let running = Number(selectedClientData.currentBalance || 0) - periodNet;
-
-    return raw.map((e) => {
-      running = running + e.debit - e.credit;
-      return { ...e, balance: running };
-    });
-  }, [
-    selectedClient,
-    selectedClientData,
-    sales,
-    creditNotes,
-    debitNotes,
-    receipts,
-    dateFrom,
-    dateTo,
-    t.reportsUi.invoice,
-    t.reportsUi.creditNote,
-    t.reportsUi.debitNote,
-    t.reportsUi.payment,
-  ]);
-
-  const totals = useMemo(() => {
-    return statementEntries.reduce(
-      (acc, entry) => ({
-        debit: acc.debit + entry.debit,
-        credit: acc.credit + entry.credit,
-      }),
-      { debit: 0, credit: 0 },
-    );
-  }, [statementEntries]);
+    void loadStatement(selectedClient);
+  }, [selectedClient, loadStatement]);
 
   const filteredClients = useMemo(() => {
-    const source = activeParties.length > 0
-      ? activeParties
-      : clients.filter((c) =>
-          sales.some((sale) => matchesClient(
-            { clientId: sale.clientId, customerNif: sale.customerNif, customerName: sale.customerName },
-            c,
-          )),
-        );
+    const source = activeParties.length > 0 ? activeParties : clients;
     if (!searchTerm) return source;
     const term = searchTerm.toLowerCase();
     return source.filter(
       (c) => c.name.toLowerCase().includes(term) || (c.nif || '').toLowerCase().includes(term),
     );
-  }, [activeParties, clients, sales, searchTerm]);
+  }, [activeParties, clients, searchTerm]);
 
-  const formatCurrency = (value: number) => {
-    return new Intl.NumberFormat(locale, {
-      style: 'currency',
-      currency: 'AOA',
-      minimumFractionDigits: 2,
-    }).format(value);
+  const formatCurrency = (value: number) =>
+    new Intl.NumberFormat(locale, { style: 'currency', currency: 'AOA', minimumFractionDigits: 2 }).format(value);
+
+  const safeDate = (raw: string) => {
+    try {
+      return format(parseISO(raw.slice(0, 10)), 'dd/MM/yyyy');
+    } catch {
+      return raw || '—';
+    }
   };
 
   const excelData = useMemo(() => {
     if (!selectedClientData) return [];
-    return statementEntries.map((entry) => ({
-      [t.reportsUi.date]: format(parseISO(entry.date), 'dd/MM/yyyy'),
-      [t.reportsUi.type]:
-        entry.type === 'invoice'
-          ? t.reportsUi.invoice
-          : entry.type === 'payment'
-            ? t.reportsUi.payment
-            : entry.type === 'credit_note'
-              ? t.reportsUi.creditNote
-              : t.reportsUi.debitNote,
+    return lines.map((entry) => ({
+      [t.reportsUi.date]: safeDate(entry.date),
+      [t.reportsUi.type]: typeLabel(entry.type, t),
       [t.reportsUi.reference]: entry.reference,
       [t.reportsUi.description]: entry.description,
       [t.reportsUi.debit]: entry.debit,
       [t.reportsUi.credit]: entry.credit,
       [t.reportsUi.balance]: entry.balance,
     }));
-  }, [statementEntries, selectedClientData, t]);
+  }, [lines, selectedClientData, t]);
 
   const buildPrintHtml = () => {
     if (!selectedClientData) return '';
-    const rows = statementEntries
+    const rows = lines
       .map(
         (entry) => `<tr>
-          <td>${escapeHtml(format(parseISO(entry.date), 'dd/MM/yyyy'))}</td>
-          <td>${escapeHtml(
-            entry.type === 'invoice'
-              ? t.reportsUi.invoice
-              : entry.type === 'payment'
-                ? t.reportsUi.payment
-                : entry.type === 'credit_note'
-                  ? t.reportsUi.creditNote
-                  : t.reportsUi.debitNote,
-          )}</td>
+          <td>${escapeHtml(safeDate(entry.date))}</td>
+          <td>${escapeHtml(typeLabel(entry.type, t))}</td>
           <td>${escapeHtml(entry.reference)}</td>
           <td>${escapeHtml(entry.description)}</td>
           <td class="r">${entry.debit > 0 ? escapeHtml(formatCurrency(entry.debit)) : '-'}</td>
@@ -347,44 +213,12 @@ export default function ClientStatementReport() {
         <tbody>${rows}</tbody>
         <tfoot><tr class="tot">
           <td colspan="4">${escapeHtml(t.common.total)}</td>
-          <td class="r">${escapeHtml(formatCurrency(totals.debit))}</td>
-          <td class="r">${escapeHtml(formatCurrency(totals.credit))}</td>
-          <td class="r">${escapeHtml(formatCurrency(totals.debit - totals.credit))}</td>
+          <td class="r">${escapeHtml(formatCurrency(periodDebit))}</td>
+          <td class="r">${escapeHtml(formatCurrency(periodCredit))}</td>
+          <td class="r">${escapeHtml(formatCurrency(closingBalance))}</td>
         </tr></tfoot>
       </table>`,
     });
-  };
-
-  const handleExport = async () => {
-    if (!selectedClientData || excelData.length === 0) return;
-    try {
-      await exportReportExcel(excelData, `Extracto_${selectedClientData.name}_${format(new Date(), 'yyyyMMdd')}`, {
-        title: t.reportsUi.statementTitle,
-        subtitle: `${selectedClientData.name} — ${dateFrom} — ${dateTo}`,
-      });
-    } catch (e) {
-      console.error('[ClientStatementReport] excel export failed:', e);
-    }
-  };
-
-  const handlePrint = async () => {
-    const html = buildPrintHtml();
-    if (!html) return;
-    try {
-      await printReport(html);
-    } catch (e) {
-      console.error('[ClientStatementReport] print failed:', e);
-    }
-  };
-
-  const handleSavePdf = async () => {
-    const html = buildPrintHtml();
-    if (!html || !selectedClientData) return;
-    try {
-      await saveReportPdf(html, `Extracto_${selectedClientData.name}_${format(new Date(), 'yyyyMMdd')}`);
-    } catch (e) {
-      console.error('[ClientStatementReport] save pdf failed:', e);
-    }
   };
 
   return (
@@ -400,15 +234,26 @@ export default function ClientStatementReport() {
               <CardDescription>{t.reportsUi.statementDesc}</CardDescription>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" onClick={() => void handlePrint()} disabled={!selectedClient}>
+              <Button variant="outline" onClick={() => void printReport(buildPrintHtml())} disabled={!selectedClient || loading}>
                 <Printer className="w-4 h-4 mr-2" />
                 {t.reportsUi.print}
               </Button>
-              <Button variant="outline" onClick={() => void handleSavePdf()} disabled={!selectedClient}>
+              <Button
+                variant="outline"
+                onClick={() => void saveReportPdf(buildPrintHtml(), `Extracto_${selectedClientData?.name || 'cliente'}_${format(new Date(), 'yyyyMMdd')}`)}
+                disabled={!selectedClient || loading}
+              >
                 <FileDown className="w-4 h-4 mr-2" />
                 {t.reportsUi.savePdf}
               </Button>
-              <Button variant="outline" onClick={() => void handleExport()} disabled={!selectedClient}>
+              <Button
+                variant="outline"
+                onClick={() => void exportReportExcel(excelData, `Extracto_${selectedClientData?.name || 'cliente'}_${format(new Date(), 'yyyyMMdd')}`, {
+                  title: t.reportsUi.statementTitle,
+                  subtitle: `${selectedClientData?.name || ''} — ${dateFrom} — ${dateTo}`,
+                })}
+                disabled={!selectedClient || loading || excelData.length === 0}
+              >
                 <Download className="w-4 h-4 mr-2" />
                 {t.reportsUi.exportExcel}
               </Button>
@@ -445,14 +290,14 @@ export default function ClientStatementReport() {
             </div>
             {!shared && (
               <>
-            <div>
-              <Label>{t.reportsUi.dateFrom}</Label>
-              <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
-            </div>
-            <div>
-              <Label>{t.reportsUi.dateTo}</Label>
-              <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
-            </div>
+                <div>
+                  <Label>{t.reportsUi.dateFrom}</Label>
+                  <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+                </div>
+                <div>
+                  <Label>{t.reportsUi.dateTo}</Label>
+                  <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+                </div>
               </>
             )}
           </div>
@@ -461,18 +306,12 @@ export default function ClientStatementReport() {
 
       {selectedClientData && (
         <ReportStatStrip
-          columns="xl:grid-cols-3"
+          columns="xl:grid-cols-4"
           items={[
-            { label: t.reportsUi.debit, value: formatCurrency(totals.debit), className: 'text-red-600' },
-            { label: t.reportsUi.credit, value: formatCurrency(totals.credit), className: 'text-green-600' },
-            {
-              label: t.reportsUi.balance,
-              value: formatCurrency(
-                statementEntries[statementEntries.length - 1]?.balance ??
-                  selectedClientData.currentBalance,
-              ),
-              hint: selectedClientData.name,
-            },
+            { label: labels.openingBalance, value: formatCurrency(openingBalance) },
+            { label: t.reportsUi.debit, value: formatCurrency(periodDebit), className: 'text-red-600' },
+            { label: t.reportsUi.credit, value: formatCurrency(periodCredit), className: 'text-green-600' },
+            { label: t.reportsUi.balance, value: formatCurrency(closingBalance), hint: selectedClientData.name },
           ]}
         />
       )}
@@ -498,26 +337,24 @@ export default function ClientStatementReport() {
                     {t.reportsUi.selectClient}
                   </TableCell>
                 </TableRow>
-              ) : statementEntries.length === 0 ? (
+              ) : loading ? (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
+                    {t.common.loading}
+                  </TableCell>
+                </TableRow>
+              ) : lines.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
                     {t.common.noResults}
                   </TableCell>
                 </TableRow>
               ) : (
-                statementEntries.map((entry) => (
+                lines.map((entry) => (
                   <TableRow key={`${entry.type}-${entry.id}`}>
-                    <TableCell>{format(parseISO(entry.date), 'dd/MM/yyyy')}</TableCell>
+                    <TableCell>{safeDate(entry.date)}</TableCell>
                     <TableCell>
-                      <Badge variant="outline">
-                        {entry.type === 'invoice'
-                          ? 'FT'
-                          : entry.type === 'payment'
-                            ? 'REC'
-                            : entry.type === 'credit_note'
-                              ? 'NC'
-                              : 'ND'}
-                      </Badge>
+                      <Badge variant="outline">{typeBadge(entry.type)}</Badge>
                     </TableCell>
                     <TableCell className="font-mono text-sm">{entry.reference}</TableCell>
                     <TableCell>{entry.description}</TableCell>

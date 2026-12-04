@@ -499,7 +499,10 @@ async function processTransactionBody(client, body) {
           [transactionType, documentId]
         );
 
+        // Sale = output. Purchase = input. Supplier return (credit_note) reverses input.
+        const isSupplierReturn = String(transactionType || '').toLowerCase() === 'credit_note';
         const direction = transactionType === 'sale' ? 'output' : 'input';
+        const sign = isSupplierReturn ? -1 : 1;
         for (const row of summaryRows.rows) {
           await client.query(
             `INSERT INTO tax_summaries
@@ -510,8 +513,8 @@ async function processTransactionBody(client, body) {
               documentId,
               row.tax_code,
               Number(row.tax_rate || 0),
-              Number(row.total_base || 0),
-              Number(row.total_tax || 0),
+              Number(row.total_base || 0) * sign,
+              Number(row.total_tax || 0) * sign,
               direction,
               periodYear,
               periodMonth,
@@ -700,7 +703,9 @@ async function applyTaxLinesAndDocumentLinks(client, body, result) {
        GROUP BY tax_code, tax_rate`,
       [transactionType, documentId]
     );
+    const isSupplierReturn = String(transactionType || '').toLowerCase() === 'credit_note';
     const direction = transactionType === 'sale' ? 'output' : 'input';
+    const sign = isSupplierReturn ? -1 : 1;
     for (const row of summaryRows.rows) {
       await client.query(
         `INSERT INTO tax_summaries
@@ -711,8 +716,8 @@ async function applyTaxLinesAndDocumentLinks(client, body, result) {
           documentId,
           row.tax_code,
           Number(row.tax_rate || 0),
-          Number(row.total_base || 0),
-          Number(row.total_tax || 0),
+          Number(row.total_base || 0) * sign,
+          Number(row.total_tax || 0) * sign,
           direction,
           periodYear,
           periodMonth,

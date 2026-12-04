@@ -115,7 +115,9 @@ export function ReportsSnapshot({
     {
       id: 'receber' as const,
       title: t.reportsCenterUi.doorReceivable,
-      hint: cardHint(t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.receivableCount))),
+      hint: cardHint(
+        `${t.reportsCenterUi.snapshotOpenNow} · ${t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.receivableCount))}`,
+      ),
       amount: arTotal,
       tone: 'amber' as NexorTone,
       icon: Clock,
@@ -123,7 +125,9 @@ export function ReportsSnapshot({
     {
       id: 'pagar' as const,
       title: t.reportsCenterUi.doorPayable,
-      hint: cardHint(t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.payableCount))),
+      hint: cardHint(
+        `${t.reportsCenterUi.snapshotOpenNow} · ${t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.payableCount))}`,
+      ),
       amount: apTotal,
       tone: 'rose' as NexorTone,
       icon: Truck,

@@ -102,19 +102,11 @@ function ReportsInner() {
     let salesMonth = 0;
     let receivable = 0;
     let payable = 0;
-    let avgMargin = 0;
     try {
-      const kpis = await api.dashboard.kpis(apiBranchId);
-      const data = kpis.data as {
-        monthSales?: { total?: number };
-        openAR?: { total?: number };
-        openAP?: { total?: number };
-        avgMargin?: number;
-      } | undefined;
-      salesMonth = Number(data?.monthSales?.total) || 0;
-      receivable = Number(data?.openAR?.total) || 0;
-      payable = Number(data?.openAP?.total) || 0;
-      avgMargin = Number(data?.avgMargin) || 0;
+      const home = await api.analytics.home({ dateFrom: packFrom, dateTo: packTo, branchId: apiBranchId });
+      salesMonth = Number(home.data?.salesTotal) || 0;
+      receivable = Number(home.data?.receivable) || 0;
+      payable = Number(home.data?.payable) || 0;
     } catch {
       /* demo / offline */
     }
@@ -123,7 +115,6 @@ function ReportsInner() {
       { Metric: t.reportsCenterUi.quickStats.salesMonth, Value: salesMonth },
       { Metric: t.reportsCenterUi.quickStats.receivable, Value: receivable },
       { Metric: t.reportsCenterUi.quickStats.payable, Value: payable },
-      { Metric: t.reportsCenterUi.quickStats.avgMargin, Value: `${avgMargin.toFixed(1)}%` },
       { Metric: t.reportsUi.dateFrom, Value: packFrom },
       { Metric: t.reportsUi.dateTo, Value: packTo },
       { Metric: t.salesAnalysisUi.branch, Value: branchLabel },
@@ -162,7 +153,7 @@ function ReportsInner() {
     }
 
     try {
-      const bs = await api.chartOfAccounts.getBalanceSheet(packTo, prevAsOf);
+      const bs = await api.chartOfAccounts.getBalanceSheet(packTo, prevAsOf, apiBranchId);
       const rows = Array.isArray(bs.data?.rows) ? bs.data.rows : [];
       if (rows.length) {
         balanceSheet = rows
@@ -180,28 +171,64 @@ function ReportsInner() {
     }
 
     try {
-      const iva = await api.tax.ivaReport(year, month);
-      const lines = Array.isArray(iva.data?.lines) ? iva.data.lines : [];
+      // Sum every calendar month touched by the selected range (not only packTo's month).
+      const months: { year: number; month: number }[] = [];
+      {
+        let y = Number(packFrom.slice(0, 4)) || year;
+        let m = Number(packFrom.slice(5, 7)) || month;
+        const endY = Number(packTo.slice(0, 4)) || year;
+        const endM = Number(packTo.slice(5, 7)) || month;
+        while (y < endY || (y === endY && m <= endM)) {
+          months.push({ year: y, month: m });
+          m += 1;
+          if (m > 12) {
+            m = 1;
+            y += 1;
+          }
+        }
+      }
+      const ivaResults = await Promise.all(months.map(({ year: y, month: mo }) => api.tax.ivaReport(y, mo)));
+      const merged = new Map<string, { direction: string; tax_code: string; tax_rate: number; total_base: number; total_tax: number }>();
+      let outputTax = 0;
+      let inputTax = 0;
+      for (const iva of ivaResults) {
+        outputTax += Number(iva.data?.outputTax) || 0;
+        inputTax += Number(iva.data?.inputTax) || 0;
+        for (const l of Array.isArray(iva.data?.lines) ? iva.data.lines : []) {
+          const key = `${l.direction}|${l.tax_code}|${l.tax_rate}`;
+          const prev = merged.get(key) || {
+            direction: String(l.direction || ''),
+            tax_code: String(l.tax_code || ''),
+            tax_rate: Number(l.tax_rate) || 0,
+            total_base: 0,
+            total_tax: 0,
+          };
+          prev.total_base += Number(l.total_base) || 0;
+          prev.total_tax += Number(l.total_tax) || 0;
+          merged.set(key, prev);
+        }
+      }
+      const lines = [...merged.values()];
       if (lines.length) {
-        vatSheet = lines.map((l: Record<string, unknown>) => ({
+        vatSheet = lines.map((l) => ({
           Direction: l.direction,
           Code: l.tax_code,
           Rate: l.tax_rate,
-          Base: Number(l.total_base) || 0,
-          Tax: Number(l.total_tax) || 0,
+          Base: l.total_base,
+          Tax: l.total_tax,
         }));
         vatSheet.push({
           Direction: 'net',
           Code: '',
           Rate: '',
           Base: '',
-          Tax: Number(iva.data?.ivaPayable ?? Number(iva.data?.outputTax || 0) - Number(iva.data?.inputTax || 0)),
+          Tax: outputTax - inputTax,
         });
       } else {
         vatSheet = [
-          { Metric: 'Output VAT', Value: Number(iva.data?.outputTax) || 0 },
-          { Metric: 'Input VAT', Value: Number(iva.data?.inputTax) || 0 },
-          { Metric: 'Net payable', Value: Number(iva.data?.ivaPayable) || 0 },
+          { Metric: 'Output VAT', Value: outputTax },
+          { Metric: 'Input VAT', Value: inputTax },
+          { Metric: 'Net payable', Value: outputTax - inputTax },
         ];
       }
     } catch (e) {

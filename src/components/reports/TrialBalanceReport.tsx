@@ -163,6 +163,14 @@ export default function TrialBalanceReport({
     highlightRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, [highlightAccountCode, accounts]);
 
+  const emptyTotals = {
+    openingDebit: 0,
+    openingCredit: 0,
+    periodDebit: 0,
+    periodCredit: 0,
+    closingDebit: 0,
+    closingCredit: 0,
+  };
   const totals = accounts.reduce(
     (acc, account) => ({
       openingDebit: acc.openingDebit + account.openingDebit,
@@ -172,8 +180,30 @@ export default function TrialBalanceReport({
       closingDebit: acc.closingDebit + account.closingDebit,
       closingCredit: acc.closingCredit + account.closingCredit,
     }),
-    { openingDebit: 0, openingCredit: 0, periodDebit: 0, periodCredit: 0, closingDebit: 0, closingCredit: 0 },
+    { ...emptyTotals },
   );
+  // Balance OK/diff must use the full GL, not search/type-filtered rows.
+  const balanceCheckTotals = useMemo(() => {
+    return data
+      .filter(rowHasActivity)
+      .map((row) => {
+        const filterKey = API_TYPE_TO_FILTER[row.account_type] || row.account_type;
+        const typeLabel = typeLabels[filterKey as keyof typeof typeLabels] || row.account_type;
+        return mapRowToAccountBalance(row, typeLabel, filterKey, language, t);
+      })
+      .reduce(
+        (acc, account) => ({
+          openingDebit: acc.openingDebit + account.openingDebit,
+          openingCredit: acc.openingCredit + account.openingCredit,
+          periodDebit: acc.periodDebit + account.periodDebit,
+          periodCredit: acc.periodCredit + account.periodCredit,
+          closingDebit: acc.closingDebit + account.closingDebit,
+          closingCredit: acc.closingCredit + account.closingCredit,
+        }),
+        { ...emptyTotals },
+      );
+  }, [data, typeLabels, language, t]);
+  const filtersActive = accountType !== 'all' || query.trim().length > 0;
 
   const formatMoney = (value: number) => value.toLocaleString(locale, { minimumFractionDigits: 2 });
   const dash = t.common.dash;
@@ -450,22 +480,27 @@ export default function TrialBalanceReport({
         </CardContent>
       </Card>
 
-      {!isLoading && accounts.length > 0 && (
-        <div className="flex gap-4 text-sm">
+      {!isLoading && (accounts.length > 0 || balanceCheckTotals.closingDebit > 0 || balanceCheckTotals.closingCredit > 0) && (
+        <div className="flex flex-wrap gap-4 text-sm">
           <div
             className={`px-4 py-2 rounded ${
-              Math.abs(totals.closingDebit - totals.closingCredit) < 0.01
+              Math.abs(balanceCheckTotals.closingDebit - balanceCheckTotals.closingCredit) < 0.01
                 ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-200'
                 : 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200'
             }`}
           >
-            {Math.abs(totals.closingDebit - totals.closingCredit) < 0.01
+            {Math.abs(balanceCheckTotals.closingDebit - balanceCheckTotals.closingCredit) < 0.01
               ? t.trialBalanceUi.balanceOk
               : t.trialBalanceUi.balanceDiff.replace(
                   '{amount}',
-                  formatMoney(Math.abs(totals.closingDebit - totals.closingCredit)),
+                  formatMoney(Math.abs(balanceCheckTotals.closingDebit - balanceCheckTotals.closingCredit)),
                 )}
           </div>
+          {filtersActive && (
+            <div className="px-4 py-2 rounded bg-muted text-muted-foreground">
+              {t.trialBalanceUi.balanceCheckFiltered}
+            </div>
+          )}
         </div>
       )}
     </div>

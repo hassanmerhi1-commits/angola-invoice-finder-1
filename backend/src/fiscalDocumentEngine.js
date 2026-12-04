@@ -406,6 +406,20 @@ async function processCreditNote(client, data) {
     sale.invoice_number,
   );
 
+  try {
+    const { writeTaxSummariesFromItems } = require('./lib/taxSummaries');
+    await writeTaxSummariesFromItems(client, {
+      documentType: 'credit_note',
+      documentId: noteId,
+      items,
+      direction: 'output',
+      sign: -1,
+      date: issuedAt,
+    });
+  } catch (taxErr) {
+    console.warn('[FISCAL] credit note tax summary skipped:', taxErr.message);
+  }
+
   await auditLog(client, {
     tableName: 'credit_notes',
     recordId: noteId,

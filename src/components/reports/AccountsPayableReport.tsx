@@ -6,14 +6,21 @@ import { Badge } from '@/components/ui/badge';
 import { Download, FileText, Loader2, Wrench } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { isDemoMode } from '@/lib/api/config';
-import { format, differenceInDays, parseISO } from 'date-fns';
-import { pt } from 'date-fns/locale';
+import { format, parseISO } from 'date-fns';
 import { exportReportExcel } from '@/lib/reportExport';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
 import { ReportStockStatus } from '@/components/reports/ReportStockStatus';
+import { localISODate } from '@/lib/workingDayAccess';
+
+function calendarDaysBetween(fromYmd: string, toYmd: string): number {
+  const [fy, fm, fd] = fromYmd.split('-').map(Number);
+  const [ty, tm, td] = toYmd.split('-').map(Number);
+  if (![fy, fm, fd, ty, tm, td].every((n) => Number.isFinite(n))) return 0;
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86400000);
+}
 
 interface PayableEntry {
   supplierId: string;
@@ -50,7 +57,8 @@ export default function AccountsPayableReport() {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
   const { apiBranchId, dateTo, shared } = useSharedReportFilters();
-  const asOf = shared ? dateTo : format(new Date(), 'yyyy-MM-dd');
+  const asOf = shared ? dateTo : localISODate();
+  const today = localISODate();
   const [expandedSupplier, setExpandedSupplier] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [repairing, setRepairing] = useState(false);
@@ -120,7 +128,6 @@ export default function AccountsPayableReport() {
   };
 
   const payableReport = useMemo((): PayableEntry[] => {
-    const asOfDate = parseISO(asOf);
     const bySupplier: Record<string, PayableEntry> = {};
 
     for (const row of payableLines) {
@@ -128,7 +135,7 @@ export default function AccountsPayableReport() {
       if (!supplierId) continue;
 
       const amount = Number(row.remaining_amount || 0);
-      if (amount <= 0.001) continue;
+      if (Math.abs(amount) <= 0.001) continue;
 
       const docDate = String(row.document_date || '').slice(0, 10) || asOf;
       if (docDate > asOf) continue;
@@ -156,8 +163,7 @@ export default function AccountsPayableReport() {
         : Number.isFinite(docTime)
           ? format(docTime + getPaymentTermDays(entry.paymentTerms) * 86400000, 'yyyy-MM-dd')
           : asOf;
-      const rawDays = differenceInDays(parseISO(dueDate), asOfDate);
-      const daysUntilDue = Number.isFinite(rawDays) ? rawDays : 0;
+      const daysUntilDue = calendarDaysBetween(asOf, dueDate);
 
       if (daysUntilDue >= 0) entry.current += amount;
       else if (daysUntilDue >= -30) entry.days30 += amount;
@@ -176,7 +182,7 @@ export default function AccountsPayableReport() {
     }
 
     return Object.values(bySupplier)
-      .filter((e) => e.total > 0.001)
+      .filter((e) => Math.abs(e.total) > 0.001)
       .sort((a, b) => b.total - a.total);
   }, [payableLines, asOf]);
 
@@ -272,7 +278,9 @@ export default function AccountsPayableReport() {
                 {t.reportsUi.payablesTitle}
               </CardTitle>
               <CardDescription>
-                {t.reportsUi.payablesDesc} {t.reportsCenterUi.agingAsOfHint} {t.reportsCenterUi.asOfDate.replace('{date}', asOf)}
+                {t.reportsUi.payablesDesc} {t.reportsCenterUi.agingCurrentBalancesHint}{' '}
+                {t.reportsCenterUi.agingAsOfHint} {t.reportsCenterUi.asOfDate.replace('{date}', asOf)}
+                {asOf !== today ? ` (${t.reportsCenterUi.agingBalancesAsOfToday.replace('{date}', today)})` : ''}
               </CardDescription>
             </div>
             <Button variant="outline" onClick={handleExport}>

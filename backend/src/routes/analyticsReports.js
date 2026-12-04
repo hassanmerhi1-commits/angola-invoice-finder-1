@@ -3,6 +3,7 @@ const express = require('express');
 const db = require('../db');
 const { attachUserBranchScope, resolveListBranchId } = require('../middleware/branchScope');
 const { buildMonthControl } = require('../lib/monthControl');
+const { dateRangeSql } = require('../lib/dateRangeFilter');
 
 function num(value) {
   const n = Number(value);
@@ -40,19 +41,26 @@ module.exports = function () {
         return res.status(400).json({ error: 'dateFrom and dateTo are required' });
       }
 
-      const params = [`${dateFrom}T00:00:00`, dateTo];
+      const params = [];
       let branchClause = '';
+      const dateSql = dateRangeSql(db, 'created_at', params, dateFrom, dateTo);
       if (branchId) {
         params.push(branchId);
         branchClause = ` AND branch_id = $${params.length}`;
       }
+      const baseWhere = `status = 'completed'${dateSql}${branchClause}`;
 
-      const endExclusive =
-        db.engine === 'postgres'
-          ? `created_at < ($2::date + INTERVAL '1 day')`
-          : `date(created_at) <= date($2)`;
+      const cnParams = [];
+      let cnBranch = '';
+      const cnDateSql = dateRangeSql(db, 'COALESCE(issued_at, created_at)', cnParams, dateFrom, dateTo);
+      if (branchId) {
+        cnParams.push(branchId);
+        cnBranch = ` AND branch_id = $${cnParams.length}`;
+      }
 
-      const baseWhere = `status = 'completed' AND created_at >= $1 AND ${endExclusive}${branchClause}`;
+      const dayExpr = db.engine === 'postgres'
+        ? `(created_at AT TIME ZONE 'Africa/Luanda')::date`
+        : `date(created_at)`;
 
       const [totalsRes, methodsRes, byDayRes, cnTotalsRes] = await Promise.all([
         db.query(
@@ -72,51 +80,33 @@ module.exports = function () {
           params,
         ),
         db.query(
-          db.engine === 'postgres'
-            ? `SELECT to_char(created_at::date, 'YYYY-MM-DD') AS date,
-                      COALESCE(SUM(total), 0) AS revenue,
-                      COUNT(*) AS transactions
-               FROM sales
-               WHERE ${baseWhere}
-               GROUP BY created_at::date
-               ORDER BY created_at::date`
-            : `SELECT date(created_at) AS date,
-                      COALESCE(SUM(total), 0) AS revenue,
-                      COUNT(*) AS transactions
-               FROM sales
-               WHERE ${baseWhere}
-               GROUP BY date(created_at)
-               ORDER BY date(created_at)`,
+          `SELECT to_char(${dayExpr}, 'YYYY-MM-DD') AS date,
+                  COALESCE(SUM(total), 0) AS revenue,
+                  COUNT(*) AS transactions
+           FROM sales
+           WHERE ${baseWhere}
+           GROUP BY ${dayExpr}
+           ORDER BY ${dayExpr}`,
           params,
-        ),
-        // Net credit notes (issued) against sales totals for the same period.
-        (async () => {
-          try {
-            const cnParams = [`${dateFrom}T00:00:00`, dateTo];
-            let cnBranch = '';
-            if (branchId) {
-              cnParams.push(branchId);
-              cnBranch = ` AND branch_id = $${cnParams.length}`;
-            }
-            const cnEnd =
-              db.engine === 'postgres'
-                ? `COALESCE(issued_at, created_at) < ($2::date + INTERVAL '1 day')`
-                : `date(COALESCE(issued_at, created_at)) <= date($2)`;
-            return db.query(
-              `SELECT
-                 COALESCE(SUM(total), 0) AS revenue,
-                 COALESCE(SUM(tax_amount), 0) AS tax,
-                 COUNT(*) AS notes
-               FROM credit_notes
-               WHERE status IN ('issued', 'transmitted')
-                 AND COALESCE(issued_at, created_at) >= $1
-                 AND ${cnEnd}${cnBranch}`,
-              cnParams,
-            );
-          } catch (_) {
-            return { rows: [{ revenue: 0, tax: 0, notes: 0 }] };
-          }
-        })(),
+        ).catch(() => db.query(
+          `SELECT date(created_at) AS date,
+                  COALESCE(SUM(total), 0) AS revenue,
+                  COUNT(*) AS transactions
+           FROM sales
+           WHERE ${baseWhere}
+           GROUP BY date(created_at)
+           ORDER BY date(created_at)`,
+          params,
+        )),
+        db.query(
+          `SELECT
+             COALESCE(SUM(total), 0) AS revenue,
+             COALESCE(SUM(tax_amount), 0) AS tax,
+             COUNT(*) AS notes
+           FROM credit_notes
+           WHERE status IN ('issued', 'transmitted')${cnDateSql}${cnBranch}`,
+          cnParams,
+        ).catch(() => ({ rows: [{ revenue: 0, tax: 0, notes: 0 }] })),
       ]);
 
       const byPaymentMethod = { cash: 0, card: 0, transfer: 0, mixed: 0, credit: 0 };
@@ -173,29 +163,41 @@ module.exports = function () {
       };
       if (scopedBranchId === undefined || !dateFrom || !dateTo) return res.json(empty);
       const branchId = scopedBranchId || null;
-      const params = [`${dateFrom}T00:00:00`, dateTo];
-      let branchSql = '';
+      const saleParams = [];
+      const saleDateSql = dateRangeSql(db, 'created_at', saleParams, dateFrom, dateTo);
+      let saleBranch = '';
       if (branchId) {
-        params.push(branchId);
-        branchSql = ` AND branch_id = $${params.length}`;
+        saleParams.push(branchId);
+        saleBranch = ` AND branch_id = $${saleParams.length}`;
       }
-      const endExclusive = db.engine === 'postgres'
-        ? `created_at < ($2::date + INTERVAL '1 day')`
-        : `date(created_at) <= date($2)`;
+      const noteParams = [];
+      const noteDateSql = dateRangeSql(db, 'COALESCE(issued_at, created_at)', noteParams, dateFrom, dateTo);
+      let noteBranch = '';
+      if (branchId) {
+        noteParams.push(branchId);
+        noteBranch = ` AND branch_id = $${noteParams.length}`;
+      }
+      const returnParams = [];
+      const returnDateSql = dateRangeSql(db, 'created_at', returnParams, dateFrom, dateTo);
+      let returnBranch = '';
+      if (branchId) {
+        returnParams.push(branchId);
+        returnBranch = ` AND branch_id = $${returnParams.length}`;
+      }
       const productBranch = branchId ? ` AND branch_id = $1` : '';
       const openBranch = branchId ? ` AND branch_id = $1` : '';
+      const purchaseDay = db.engine === 'postgres'
+        ? `COALESCE(date, (created_at AT TIME ZONE 'Africa/Luanda')::date)`
+        : `COALESCE(date(date), date(created_at))`;
 
-      const issuedEnd = db.engine === 'postgres'
-        ? `COALESCE(issued_at, created_at) < ($2::date + INTERVAL '1 day')`
-        : `date(COALESCE(issued_at, created_at)) <= date($2)`;
       const [salesRes, arRes, apRes, stockRes, purchaseVatRes, noteRes, debitRes, returnVatRes] = await Promise.all([
         db.query(
           `SELECT COALESCE(SUM(total), 0) AS total,
                   COUNT(*) AS count,
                   COALESCE(SUM(tax_amount), 0) AS tax
            FROM sales
-           WHERE status = 'completed' AND created_at >= $1 AND ${endExclusive}${branchSql}`,
-          params,
+           WHERE status = 'completed'${saleDateSql}${saleBranch}`,
+          saleParams,
         ).catch(() => ({ rows: [{ total: 0, count: 0, tax: 0 }] })),
         db.query(
           `SELECT COUNT(*) AS count,
@@ -222,39 +224,29 @@ module.exports = function () {
         db.query(
           `SELECT COALESCE(SUM(iva_total), 0) AS value
            FROM purchase_invoices
-           WHERE "date" >= $1 AND "date" <= $2
+           WHERE ${purchaseDay} >= $1 AND ${purchaseDay} <= $2
              AND LOWER(COALESCE(status, 'confirmed')) NOT IN ('draft', 'pending', 'cancelled', 'canceled', 'void', 'voided')
+             AND (is_pending IS NULL OR CAST(is_pending AS TEXT) IN ('0', 'false', 'f'))
              ${branchId ? 'AND branch_id = $3' : ''}`,
           branchId ? [dateFrom, dateTo, branchId] : [dateFrom, dateTo],
         ).catch(() => ({ rows: [{ value: 0 }] })),
         db.query(
           `SELECT COALESCE(SUM(total), 0) AS total, COALESCE(SUM(tax_amount), 0) AS tax
            FROM credit_notes
-           WHERE status IN ('issued', 'transmitted')
-             AND COALESCE(issued_at, created_at) >= $1
-             AND ${db.engine === 'postgres'
-               ? `COALESCE(issued_at, created_at) < ($2::date + INTERVAL '1 day')`
-               : `date(COALESCE(issued_at, created_at)) <= date($2)`}
-             ${branchSql}`,
-          params,
+           WHERE status IN ('issued', 'transmitted')${noteDateSql}${noteBranch}`,
+          noteParams,
         ).catch(() => ({ rows: [{ total: 0, tax: 0 }] })),
         db.query(
           `SELECT COALESCE(SUM(total), 0) AS total, COALESCE(SUM(tax_amount), 0) AS tax
            FROM debit_notes
-           WHERE status IN ('issued', 'transmitted')
-             AND COALESCE(issued_at, created_at) >= $1
-             AND ${issuedEnd}
-             ${branchSql}`,
-          params,
+           WHERE status IN ('issued', 'transmitted')${noteDateSql}${noteBranch}`,
+          noteParams,
         ).catch(() => ({ rows: [{ total: 0, tax: 0 }] })),
         db.query(
           `SELECT COALESCE(SUM(tax_amount), 0) AS value
            FROM supplier_returns
-           WHERE LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'canceled')
-             AND created_at >= $1
-             AND ${endExclusive}
-             ${branchSql}`,
-          params,
+           WHERE LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'canceled')${returnDateSql}${returnBranch}`,
+          returnParams,
         ).catch(() => ({ rows: [{ value: 0 }] })),
       ]);
 

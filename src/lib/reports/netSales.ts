@@ -1,4 +1,5 @@
 import type { CreditNote, DebitNote, Sale, SaleItem } from '@/types/erp';
+import { timestampLocalDate } from '@/lib/workingDayAccess';
 
 export type ReportSalesFilter = {
   dateFrom: string;
@@ -9,7 +10,7 @@ export type ReportSalesFilter = {
 };
 
 function localDate(raw?: string): string {
-  return raw ? String(raw).slice(0, 10) : '';
+  return timestampLocalDate(raw) || (raw ? String(raw).slice(0, 10) : '');
 }
 
 /** Map issued credit notes to Sale-shaped rows with negated amounts for netting in reports. */
@@ -75,7 +76,13 @@ export function filterReportSales(
   });
 }
 
-/** Extra charges. No stock cost — the amount is pure revenue. */
+/** Credit-note and debit-note rows: money only, never a sale of their own. */
+export function isAdjustmentRow(id: string | undefined): boolean {
+  const value = String(id || '');
+  return value.startsWith('cn:') || value.startsWith('dn:');
+}
+
+/** Extra charges. Money only: no goods leave, so no units and no cost. */
 export function debitNotesToSales(notes: DebitNote[]): Sale[] {
   return (notes || [])
     .filter((n) => n && String(n.status || '').toLowerCase() !== 'cancelled' && String(n.status || '').toLowerCase() !== 'draft')
@@ -84,7 +91,7 @@ export function debitNotesToSales(notes: DebitNote[]): Sale[] {
         productId: item.sourceProductId || '',
         productName: item.description,
         sku: '',
-        quantity: Math.abs(Number(item.quantity) || 0),
+        quantity: 0,
         unitPrice: Number(item.unitPrice) || 0,
         unitCost: 0,
         discount: 0,

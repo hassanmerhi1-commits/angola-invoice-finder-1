@@ -4,7 +4,11 @@ import { useTranslation } from '@/i18n';
 import { isDemoMode } from '@/lib/api/config';
 import { useBranchScope } from '@/hooks/useBranchScope';
 import { useSales } from '@/hooks/useERP';
+import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
 import { lineUnitCost, reportUnitCost, useReportProducts, type ReportProductLookup } from '@/hooks/useReportProducts';
+import { creditNotesToNegativeSales, isAdjustmentRow } from '@/lib/reports/netSales';
+import { normalizePosPaymentMethod } from '@/lib/posShiftSales';
+import { localISODate, timestampLocalDate } from '@/lib/workingDayAccess';
 import type { Sale, Product } from '@/types/erp';
 import {
   BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, AreaChart, Area,
@@ -23,31 +27,28 @@ export function DashboardChartsProvider({ children }: { children: ReactNode }) {
   const dateFrom = useMemo(() => {
     const d = new Date();
     d.setDate(d.getDate() - 30);
-    return toLocalDateStr(d);
+    return localISODate(d);
   }, []);
-  const dateTo = useMemo(() => toLocalDateStr(new Date()), []);
-  // Charts need line items for top products — bound to last 30 days to stay fast.
-  const { sales } = useSales(apiBranchId, { light: false, dateFrom, dateTo, limit: 500 });
+  const dateTo = useMemo(() => localISODate(), []);
+  // Charts need line items for top products — page the whole 30-day window.
+  const { sales } = useSales(apiBranchId, { light: false, dateFrom, dateTo, complete: true });
+  const { creditNotes } = useReportCreditNotes(apiBranchId, { dateFrom, dateTo });
   const { products, lookup } = useReportProducts(apiBranchId);
-  const value = useMemo(() => ({ sales, products, lookup }), [sales, products, lookup]);
+  const netSales = useMemo(
+    () => [...sales.filter(isCompletedSale), ...creditNotesToNegativeSales(creditNotes)],
+    [sales, creditNotes],
+  );
+  const value = useMemo(() => ({ sales: netSales, products, lookup }), [netSales, products, lookup]);
   return <ChartsDataContext.Provider value={value}>{children}</ChartsDataContext.Provider>;
 }
 
 // ==================== DATA HELPERS ====================
 
-function toLocalDateStr(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 function saleLocalDate(sale: Sale | Record<string, unknown>): string {
   const raw = (sale as Sale).createdAt
     || (sale as Record<string, string>).created_at
     || (sale as Record<string, string>).date;
-  if (!raw) return '';
-  return toLocalDateStr(new Date(raw));
+  return timestampLocalDate(raw);
 }
 
 function isCompletedSale(sale: Sale | Record<string, unknown>): boolean {
@@ -246,6 +247,7 @@ export function TopProductsChart() {
   const { c, fmtMoney } = useChartsI18n();
   const sales = useChartSales();
 
+  const { lookup } = useChartProducts();
   const data = useMemo(() => {
     const completed = sales.filter(isCompletedSale);
     const productMap = new Map<string, { name: string; revenue: number; cost: number }>();
@@ -254,8 +256,9 @@ export function TopProductsChart() {
       for (const item of (sale.items || [])) {
         const key = item.productId || item.productName;
         const existing = productMap.get(key) || { name: item.productName || key, revenue: 0, cost: 0 };
+        const qty = Number(item.quantity) || 0;
         existing.revenue += saleLineRevenue(item);
-        existing.cost += (Number((item as { costPrice?: number }).costPrice) || 0) * (Number(item.quantity) || 0);
+        existing.cost += lineUnitCost(item, lookup(item.productId, item.sku)) * qty;
         productMap.set(key, existing);
       }
     }
@@ -264,7 +267,7 @@ export function TopProductsChart() {
       .map(p => ({ ...p, margin: p.revenue - p.cost }))
       .sort((a, b) => b.revenue - a.revenue)
       .slice(0, 8);
-  }, [sales]);
+  }, [sales, lookup]);
 
   return (
     <Card className="nexor-stat-card">
@@ -381,13 +384,12 @@ export function DailySalesChart() {
 
   const data = useMemo(() => {
     const completed = sales.filter(isCompletedSale);
-    const now = new Date();
     const days: { date: string; label: string; total: number; count: number }[] = [];
 
     for (let i = 13; i >= 0; i--) {
-      const d = new Date(now);
+      const d = new Date();
       d.setDate(d.getDate() - i);
-      const dateStr = toLocalDateStr(d);
+      const dateStr = localISODate(d);
       const label = `${d.getDate()}/${d.getMonth() + 1}`;
 
       const daySales = completed.filter((s) => saleLocalDate(s) === dateStr);
@@ -396,7 +398,7 @@ export function DailySalesChart() {
         date: dateStr,
         label,
         total: daySales.reduce((s, sale) => s + (sale.total || 0), 0),
-        count: daySales.length,
+        count: daySales.filter((s) => !isAdjustmentRow(s.id)).length,
       });
     }
     return days;
@@ -510,7 +512,7 @@ export function PaymentMethodChart() {
   const sales = useChartSales();
 
   const data = useMemo(() => {
-    const completed = sales.filter(isCompletedSale);
+    const invoices = sales.filter((s) => isCompletedSale(s) && !isAdjustmentRow(s.id));
     const methods: Record<string, { name: string; value: number; count: number }> = {
       cash: { name: c.methodCash, value: 0, count: 0 },
       card: { name: c.methodCard, value: 0, count: 0 },
@@ -518,8 +520,8 @@ export function PaymentMethodChart() {
       mixed: { name: c.methodMixed, value: 0, count: 0 },
     };
 
-    for (const sale of completed) {
-      const method = sale.paymentMethod || 'cash';
+    for (const sale of invoices) {
+      const method = normalizePosPaymentMethod(sale.paymentMethod);
       if (methods[method]) {
         methods[method].value += sale.total || 0;
         methods[method].count += 1;

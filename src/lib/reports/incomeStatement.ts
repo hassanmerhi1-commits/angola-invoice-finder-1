@@ -95,16 +95,17 @@ export function buildIncomeStatement(rows: TbRow[], labels: IncomeStatementLabel
     + sumByTypeExcludingPrefixes(rows, 'revenue', PGC_REVENUE_PREFIXES);
   const operatingIncome = salesOfGoods + services + otherIncome;
 
+  // Class 2 is the balance-sheet stock account. Buying stock is not a P&L
+  // expense — CMV (71) already carries the cost of what was sold.
   const cogs = sumByPrefix(rows, ['71']);
-  const existencias = sumByPrefix(rows, ['2']);
   const grossProfit = operatingIncome - cogs;
 
   const externalSupplies = sumByPrefix(rows, ['75']);
   const personnel = sumByPrefix(rows, ['72']);
   const depreciation = sumByPrefix(rows, ['73']);
   const otherOpex = sumByPrefix(rows, ['78', '79'])
-    + sumByTypeExcludingPrefixes(rows, 'expense', [...PGC_EXPENSE_PREFIXES, '2']);
-  const totalOperatingExpenses = existencias + externalSupplies + personnel + depreciation + otherOpex;
+    + sumByTypeExcludingPrefixes(rows, 'expense', PGC_EXPENSE_PREFIXES);
+  const totalOperatingExpenses = externalSupplies + personnel + depreciation + otherOpex;
 
   const operatingProfit = grossProfit - totalOperatingExpenses;
 
@@ -127,7 +128,6 @@ export function buildIncomeStatement(rows: TbRow[], labels: IncomeStatementLabel
     { code: '', description: labels.totalRevenue, value: totalRevenue, isSubtotal: true },
 
     { code: '', description: labels.sectionExpenses, value: 0, isHeader: true },
-    { code: '2', description: labels.inventories, value: existencias, indent: 1 },
     { code: '71', description: labels.costOfGoodsSold, value: cogs, indent: 1 },
     { code: '72', description: labels.personnelExpenses, value: personnel, indent: 1 },
     { code: '73', description: labels.depreciationAmortization, value: depreciation, indent: 1 },

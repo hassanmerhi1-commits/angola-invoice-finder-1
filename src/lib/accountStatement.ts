@@ -218,6 +218,8 @@ export function buildAccountStatement(opts: {
   const seen = new Set<string>();
 
   for (const raw of openItems) {
+    const status = str(raw.status).toLowerCase();
+    if (status === 'cleared') continue;
     const docType = str(raw.document_type ?? raw.documentType).toLowerCase();
     const docNumber = str(raw.document_number ?? raw.documentNumber);
     if (docType === 'payment' || docType === 'advance_payment') {

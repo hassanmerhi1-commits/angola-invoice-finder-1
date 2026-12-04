@@ -1,6 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
-import { getPurchaseInvoices, type PurchaseInvoice } from '@/lib/purchaseInvoiceStorage';
-import { isPurchaseInvoiceUnposted } from '@/lib/purchaseInvoiceDraft';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -9,92 +7,76 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import { useSuppliers } from '@/hooks/useERP';
-import { useBranchScope } from '@/hooks/useBranchScope';
+import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { Download, Printer, Truck, Search, Loader2, FileDown } from 'lucide-react';
-import { format, parseISO, subMonths } from 'date-fns';
-import { pt } from 'date-fns/locale';
+import { format, parseISO } from 'date-fns';
 import { api } from '@/lib/api/client';
-import { isGenericPartyName, isPlaceholderNif } from '@/lib/accountStatement';
+import {
+  buildAccountStatement,
+  statementHasDocuments,
+  unwrapList,
+  type AccountStatementMovement,
+} from '@/lib/accountStatement';
 import { useTranslation } from '@/i18n';
-import { formatDisplayDate } from '@/lib/formatDisplayDate';
 import { buildReportHtml, escapeHtml, exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 
-function isOiDebit(value: unknown): boolean {
-  return value === true || value === 1 || value === '1' || value === 'true';
+function typeBadge(type: AccountStatementMovement['type'], t: ReturnType<typeof useTranslation>['t']) {
+  switch (type) {
+    case 'purchase': return <Badge>{t.supplierStatementUi.purchase}</Badge>;
+    case 'payment': return <Badge variant="secondary">{t.supplierStatementUi.payment}</Badge>;
+    case 'credit_note': return <Badge variant="outline" className="text-green-600 border-green-600">NC</Badge>;
+    case 'debit_note': return <Badge variant="outline" className="text-red-600 border-red-600">ND</Badge>;
+    case 'advance': return <Badge variant="outline">{t.supplierStatementUi.advance}</Badge>;
+    case 'opening': return <Badge variant="outline">{t.supplierStatementUi.openingBalance ?? 'AB'}</Badge>;
+    default: return <Badge variant="outline">{type}</Badge>;
+  }
 }
 
-type RawRecord = Record<string, unknown>;
-
-function normalizeStatementPayload(data: unknown) {
-  const d = (data && typeof data === 'object' ? data : {}) as RawRecord;
-  return {
-    openItems: (d.openItems ?? d.open_items ?? []) as RawRecord[],
-    payments: (d.payments ?? []) as RawRecord[],
-    balance: (d.balance ?? { balance: 0 }) as { balance?: number },
-  };
-}
-
-function normalizeOpenItem(oi: RawRecord) {
-  return {
-    id: oi.id,
-    document_type: oi.document_type ?? oi.documentType,
-    document_number: oi.document_number ?? oi.documentNumber,
-    document_date: oi.document_date ?? oi.documentDate,
-    original_amount: oi.original_amount ?? oi.originalAmount,
-    remaining_amount: oi.remaining_amount ?? oi.remainingAmount,
-    is_debit: oi.is_debit ?? oi.isDebit,
-  };
-}
-
-function invoiceMatchesSupplier(inv: PurchaseInvoice, supplierId: string, supplier?: { id: string; nif: string; name: string }) {
-  if (!supplier) return false;
-  return (
-    inv.supplierId === supplierId ||
-    inv.supplierAccountCode === supplierId ||
-    inv.supplierAccountCode === supplier.id ||
-    (!!inv.supplierNif && inv.supplierNif === supplier.nif && !isPlaceholderNif(supplier.nif)) ||
-    (
-      inv.supplierName.trim().toLowerCase() === supplier.name.trim().toLowerCase()
-      && !isGenericPartyName(supplier.name)
-    )
-  );
-}
-
-interface StatementEntry {
-  id: string;
-  date: string;
-  type: 'purchase' | 'payment' | 'credit_note' | 'debit_note' | 'advance';
-  reference: string;
-  description: string;
-  debit: number;
-  credit: number;
-  balance: number;
+function typeLabel(type: AccountStatementMovement['type'], t: ReturnType<typeof useTranslation>['t']) {
+  if (type === 'purchase') return t.supplierStatementUi.purchase;
+  if (type === 'payment') return t.supplierStatementUi.payment;
+  if (type === 'credit_note') return t.supplierStatementUi.creditNoteShort;
+  if (type === 'debit_note') return t.supplierStatementUi.debitNoteShort;
+  if (type === 'advance') return t.supplierStatementUi.advance;
+  if (type === 'opening') return t.supplierStatementUi.openingBalance ?? 'Saldo inicial';
+  return type;
 }
 
 export default function SupplierStatementReport() {
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
-  const { apiBranchId } = useBranchScope();
   const { suppliers } = useSuppliers();
-  
-  const [selectedSupplier, setSelectedSupplier] = useState<string>('');
-  const [dateFrom, setDateFrom] = useState(format(subMonths(new Date(), 6), 'yyyy-MM-dd'));
-  const [dateTo, setDateTo] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const { dateFrom, dateTo, setDateFrom, setDateTo, shared } = useSharedReportFilters();
+
+  const [selectedSupplier, setSelectedSupplier] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [activeParties, setActiveParties] = useState<Array<{
-    id: string;
-    name: string;
-    nif: string;
-    contactPerson?: string;
-    paymentTerms?: string;
-  }>>([]);
+  const [activeParties, setActiveParties] = useState<Array<{ id: string; name: string; nif: string }>>([]);
+  const [lines, setLines] = useState<AccountStatementMovement[]>([]);
+  const [openingBalance, setOpeningBalance] = useState(0);
+  const [periodDebit, setPeriodDebit] = useState(0);
+  const [periodCredit, setPeriodCredit] = useState(0);
+  const [closingBalance, setClosingBalance] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [statementEntries, setStatementEntries] = useState<StatementEntry[]>([]);
-  const [currentBalance, setCurrentBalance] = useState(0);
+
+  const labels = useMemo(() => ({
+    invoice: t.reportsUi.invoice,
+    purchase: t.supplierStatementUi.purchase,
+    receipt: t.reportsUi.payment,
+    payment: t.supplierStatementUi.payment,
+    creditNote: t.supplierStatementUi.creditNote,
+    debitNote: t.supplierStatementUi.debitNote,
+    advance: t.supplierStatementUi.advance,
+    openingBalance: t.supplierStatementUi.openingBalance ?? 'Saldo inicial',
+    paymentWithMethod: t.supplierStatementUi.paymentWithMethod,
+    methodCash: t.chartsUi.methodCash,
+    methodCard: t.chartsUi.methodCard,
+    methodTransfer: t.chartsUi.methodTransfer,
+    methodCheque: t.supplierStatementUi.methodCheque,
+  }), [t]);
 
   const selectedSupplierData = useMemo(() => {
-    return suppliers.find(s => s.id === selectedSupplier)
-      || activeParties.find(s => s.id === selectedSupplier);
+    return suppliers.find((s) => s.id === selectedSupplier)
+      || activeParties.find((s) => s.id === selectedSupplier);
   }, [suppliers, activeParties, selectedSupplier]);
 
   useEffect(() => {
@@ -115,184 +97,57 @@ export default function SupplierStatementReport() {
     };
   }, []);
 
-  const fetchGenerationRef = useRef(0);
+  const loadStatement = useCallback(async (supplierId: string) => {
+    setLoading(true);
+    try {
+      const res = await api.payments.statement('supplier', supplierId, dateFrom, dateTo);
+      let payload = res.data;
+      if (!statementHasDocuments(payload)) {
+        const [oiRes, payRes] = await Promise.all([
+          api.payments.openItems('supplier', supplierId),
+          api.payments.list({ entityType: 'supplier', entityId: supplierId, limit: 5000 }),
+        ]);
+        payload = {
+          ...(payload && typeof payload === 'object' ? payload : {}),
+          openItems: unwrapList(oiRes.data),
+          payments: unwrapList(payRes.data),
+        };
+      }
+      const built = buildAccountStatement({
+        party: 'supplier',
+        dateFrom,
+        dateTo,
+        payload,
+        labels,
+      });
+      setLines(built.lines);
+      setOpeningBalance(built.openingBalance);
+      setPeriodDebit(built.periodDebit);
+      setPeriodCredit(built.periodCredit);
+      setClosingBalance(built.closingBalance);
+    } catch (e) {
+      console.error('[SupplierStatementReport] load failed:', e);
+      setLines([]);
+      setOpeningBalance(0);
+      setPeriodDebit(0);
+      setPeriodCredit(0);
+      setClosingBalance(0);
+    } finally {
+      setLoading(false);
+    }
+  }, [dateFrom, dateTo, labels]);
 
-  // Fetch statement from open_items + payments, supplemented by purchase invoices
   useEffect(() => {
     if (!selectedSupplier) {
-      setStatementEntries([]);
-      setCurrentBalance(0);
+      setLines([]);
+      setOpeningBalance(0);
+      setPeriodDebit(0);
+      setPeriodCredit(0);
+      setClosingBalance(0);
       return;
     }
-
-    const generation = ++fetchGenerationRef.current;
-    const supplier = suppliers.find((s) => s.id === selectedSupplier);
-
-    const fetchStatement = async () => {
-      setLoading(true);
-      try {
-        const entries: Omit<StatementEntry, 'balance'>[] = [];
-        let apiBalance: number | null = null;
-        const seenRefs = new Set<string>();
-
-        const [stmtRes, balRes] = await Promise.all([
-          api.payments.statement('supplier', selectedSupplier, dateFrom, dateTo),
-          api.payments.balance('supplier', selectedSupplier),
-        ]);
-
-        if (generation !== fetchGenerationRef.current) return;
-
-        if (!balRes.error && balRes.data != null) {
-          apiBalance = Number((balRes.data as { balance?: number }).balance ?? 0);
-        }
-
-        if (!stmtRes.error && stmtRes.data) {
-          const { openItems, payments, balance } = normalizeStatementPayload(stmtRes.data);
-          if (apiBalance === null) {
-            apiBalance = Number(balance.balance ?? 0);
-          }
-
-          for (const raw of openItems) {
-            const oi = normalizeOpenItem(raw);
-            const docType = String(oi.document_type ?? '');
-            const docNumber = String(oi.document_number ?? '');
-            if (docType === 'payment' || docType === 'advance_payment') continue;
-            if (docNumber && seenRefs.has(`oi:${docNumber}`)) continue;
-
-            const original = Number(oi.original_amount ?? 0);
-            const remaining = Number(oi.remaining_amount ?? oi.original_amount ?? 0);
-            const isDebit = isOiDebit(oi.is_debit);
-            const settled = Math.max(0, original - remaining);
-
-            let type: StatementEntry['type'] = 'purchase';
-            let description = '';
-
-            if (docType === 'invoice' || docType === 'purchase_invoice') {
-              type = 'purchase';
-              description = t.supplierStatementUi.purchaseInvoice;
-            } else if (docType === 'credit_note' || docType === 'supplier_return' || docType === 'purchase_return') {
-              type = 'credit_note';
-              description = t.supplierStatementUi.creditNote;
-            } else if (docType === 'debit_note') {
-              type = 'debit_note';
-              description = t.supplierStatementUi.debitNote;
-            } else if (docType === 'advance') {
-              type = 'advance';
-              description = t.supplierStatementUi.advance;
-            } else {
-              description = docType;
-            }
-
-            if (docNumber) seenRefs.add(`oi:${docNumber}`);
-
-            entries.push({
-              id: String(oi.id ?? docNumber),
-              date: String(oi.document_date ?? ''),
-              type,
-              reference: docNumber,
-              description,
-              debit: isDebit ? 0 : original,
-              credit: isDebit ? original : 0,
-            });
-
-            if (isDebit && settled > 0.01) {
-              entries.push({
-                id: `${oi.id}-settled`,
-                date: String(oi.document_date ?? ''),
-                type: 'credit_note',
-                reference: docNumber,
-                description: `${t.supplierStatementUi.creditNote} (${docNumber})`,
-                debit: settled,
-                credit: 0,
-              });
-            }
-          }
-
-          for (const raw of payments) {
-            const payRef = String(raw.payment_number ?? raw.paymentNumber ?? '');
-            if (payRef && seenRefs.has(`pay:${payRef}`)) continue;
-            if (payRef) seenRefs.add(`pay:${payRef}`);
-
-            const amount = Number(raw.amount ?? 0);
-            const method = raw.payment_method ?? raw.paymentMethod;
-            entries.push({
-              id: String(raw.id ?? payRef),
-              date: String(raw.created_at ?? raw.createdAt ?? ''),
-              type: 'payment',
-              reference: payRef,
-              description: t.supplierStatementUi.paymentWithMethod.replace(
-                '{method}',
-                method === 'cash'
-                  ? t.chartsUi.methodCash
-                  : method === 'transfer'
-                    ? t.chartsUi.methodTransfer
-                    : method === 'cheque'
-                      ? t.supplierStatementUi.methodCheque
-                      : String(method ?? '')
-              ),
-              debit: amount,
-              credit: 0,
-            });
-          }
-        }
-
-        if (supplier) {
-          const purchaseInvoices = await getPurchaseInvoices(apiBranchId);
-          if (generation !== fetchGenerationRef.current) return;
-
-          for (const inv of purchaseInvoices) {
-            if (isPurchaseInvoiceUnposted(inv.status) || inv.status === 'cancelled') continue;
-            if (!invoiceMatchesSupplier(inv, selectedSupplier, supplier)) continue;
-            const ref = inv.invoiceNumber;
-            if (ref && seenRefs.has(`oi:${ref}`)) continue;
-            const invDate = inv.date || inv.createdAt;
-            if (!invDate || invDate < dateFrom || invDate > `${dateTo}T23:59:59`) continue;
-            if (ref) seenRefs.add(`oi:${ref}`);
-            entries.push({
-              id: inv.id,
-              date: invDate,
-              type: 'purchase',
-              reference: ref,
-              description: `${t.supplierStatementUi.purchaseInvoice} ${ref}`,
-              debit: 0,
-              credit: inv.total,
-            });
-          }
-        }
-
-        entries.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-        let runningBalance = 0;
-        const finalEntries: StatementEntry[] = entries.map((e) => {
-          runningBalance += e.credit - e.debit;
-          return { ...e, balance: runningBalance };
-        });
-
-        if (generation !== fetchGenerationRef.current) return;
-        setStatementEntries(finalEntries);
-        setCurrentBalance(apiBalance ?? runningBalance);
-      } catch (err) {
-        console.error('[SupplierStatement] Fetch error:', err);
-        if (generation === fetchGenerationRef.current) {
-          setStatementEntries([]);
-          setCurrentBalance(0);
-        }
-      } finally {
-        if (generation === fetchGenerationRef.current) {
-          setLoading(false);
-        }
-      }
-    };
-
-    fetchStatement();
-  }, [selectedSupplier, dateFrom, dateTo, language, suppliers, t, apiBranchId]);
-
-  const totals = useMemo(() => {
-    return statementEntries.reduce((acc, entry) => ({
-      debit: acc.debit + entry.debit,
-      credit: acc.credit + entry.credit,
-    }), { debit: 0, credit: 0 });
-  }, [statementEntries]);
+    void loadStatement(selectedSupplier);
+  }, [selectedSupplier, loadStatement]);
 
   const filteredSuppliers = useMemo(() => {
     const source = activeParties.length > 0 ? activeParties : suppliers;
@@ -303,65 +158,36 @@ export default function SupplierStatementReport() {
     );
   }, [activeParties, suppliers, searchTerm]);
 
-  const formatCurrency = (value: number) => {
-    return new Intl.NumberFormat(locale, { 
-      style: 'currency', 
-      currency: 'AOA',
-      minimumFractionDigits: 2 
-    }).format(value);
-  };
+  const formatCurrency = (value: number) =>
+    new Intl.NumberFormat(locale, { style: 'currency', currency: 'AOA', minimumFractionDigits: 2 }).format(value);
 
-  const getTypeBadge = (type: StatementEntry['type']) => {
-    switch (type) {
-      case 'purchase': return <Badge>{t.supplierStatementUi.purchase}</Badge>;
-      case 'payment': return <Badge variant="secondary">{t.supplierStatementUi.payment}</Badge>;
-      case 'credit_note': return <Badge variant="outline" className="text-green-600 border-green-600">NC</Badge>;
-      case 'debit_note': return <Badge variant="outline" className="text-red-600 border-red-600">ND</Badge>;
-      case 'advance': return <Badge variant="outline">{t.supplierStatementUi.advance}</Badge>;
-      default: return <Badge variant="outline">{type}</Badge>;
+  const safeDate = (raw: string) => {
+    try {
+      return format(parseISO(String(raw).slice(0, 10)), 'dd/MM/yyyy');
+    } catch {
+      return raw || '—';
     }
   };
 
-  const handleExport = async () => {
-    if (!selectedSupplierData) return;
-
-    const data = statementEntries.map(entry => ({
-      [t.common.date]: format(parseISO(entry.date), 'dd/MM/yyyy'),
-      [t.reportsUi.type]:
-        entry.type === 'purchase' ? t.supplierStatementUi.purchase :
-        entry.type === 'payment' ? t.supplierStatementUi.payment :
-        entry.type === 'credit_note' ? t.supplierStatementUi.creditNoteShort :
-        entry.type === 'debit_note' ? t.supplierStatementUi.debitNoteShort :
-        t.supplierStatementUi.advance,
+  const excelData = useMemo(() => {
+    if (!selectedSupplierData) return [];
+    return lines.map((entry) => ({
+      [t.common.date]: safeDate(entry.date),
+      [t.reportsUi.type]: typeLabel(entry.type, t),
       [t.reportsUi.reference]: entry.reference,
       [t.common.description]: entry.description,
       [t.reportsUi.debit]: entry.debit,
       [t.reportsUi.credit]: entry.credit,
       [t.reportsUi.balance]: entry.balance,
     }));
-
-    try {
-      await exportReportExcel(data, `ContaCorrente_${selectedSupplierData.name}_${format(new Date(), 'yyyyMMdd')}`, {
-        title: t.supplierStatementUi.title,
-        subtitle: `${selectedSupplierData.name} — ${dateFrom} — ${dateTo}`,
-      });
-    } catch (e) {
-      console.error('[SupplierStatementReport] excel export failed:', e);
-    }
-  };
+  }, [lines, selectedSupplierData, t]);
 
   const buildPrintHtml = () => {
-    if (!selectedSupplierData || statementEntries.length === 0) return '';
-
-    const rows = statementEntries.map(entry => `
+    if (!selectedSupplierData || lines.length === 0) return '';
+    const rows = lines.map((entry) => `
       <tr>
-        <td>${escapeHtml(format(parseISO(entry.date.split('T')[0]), 'dd/MM/yyyy'))}</td>
-        <td>${escapeHtml(
-          entry.type === 'purchase' ? t.supplierStatementUi.purchase :
-          entry.type === 'payment' ? t.supplierStatementUi.payment :
-          entry.type === 'credit_note' ? t.supplierStatementUi.creditNoteShort :
-          entry.type === 'debit_note' ? t.supplierStatementUi.debitNoteShort : t.supplierStatementUi.advance,
-        )}</td>
+        <td>${escapeHtml(safeDate(entry.date))}</td>
+        <td>${escapeHtml(typeLabel(entry.type, t))}</td>
         <td>${escapeHtml(entry.reference)}</td>
         <td>${escapeHtml(entry.description)}</td>
         <td class="r">${entry.debit > 0 ? escapeHtml(formatCurrency(entry.debit)) : '-'}</td>
@@ -369,16 +195,13 @@ export default function SupplierStatementReport() {
         <td class="r b">${escapeHtml(formatCurrency(entry.balance))}</td>
       </tr>
     `).join('');
-
     return buildReportHtml({
       title: t.supplierStatementUi.title,
-      subtitle: t.incomeStatementUi.periodLabel
-        .replace('{from}', format(parseISO(dateFrom), 'dd/MM/yyyy'))
-        .replace('{to}', format(parseISO(dateTo), 'dd/MM/yyyy')),
+      subtitle: `${selectedSupplierData.name} — ${dateFrom} — ${dateTo}`,
       bodyHtml: `
         <p><strong>${escapeHtml(t.supplierStatementUi.supplier)}:</strong> ${escapeHtml(selectedSupplierData.name)}
-        &nbsp;|&nbsp; <strong>${escapeHtml(t.reportsUi.nif)}:</strong> ${escapeHtml(selectedSupplierData.nif)}
-        &nbsp;|&nbsp; <strong>${escapeHtml(t.reportsUi.balance)}:</strong> ${escapeHtml(formatCurrency(currentBalance))}</p>
+        &nbsp;|&nbsp; <strong>${escapeHtml(t.reportsUi.nif)}:</strong> ${escapeHtml(selectedSupplierData.nif || '')}
+        &nbsp;|&nbsp; <strong>${escapeHtml(t.reportsUi.balance)}:</strong> ${escapeHtml(formatCurrency(closingBalance))}</p>
         <table>
           <thead>
             <tr>
@@ -395,202 +218,158 @@ export default function SupplierStatementReport() {
           <tfoot>
             <tr class="tot">
               <td colspan="4">${escapeHtml(t.common.total)}</td>
-              <td class="r">${escapeHtml(formatCurrency(totals.debit))}</td>
-              <td class="r">${escapeHtml(formatCurrency(totals.credit))}</td>
-              <td class="r">${escapeHtml(formatCurrency(totals.credit - totals.debit))}</td>
+              <td class="r">${escapeHtml(formatCurrency(periodDebit))}</td>
+              <td class="r">${escapeHtml(formatCurrency(periodCredit))}</td>
+              <td class="r">${escapeHtml(formatCurrency(closingBalance))}</td>
             </tr>
           </tfoot>
-        </table>
-        <p class="muted">${escapeHtml(t.supplierStatementUi.printedAt.replace('{date}', format(new Date(), 'dd/MM/yyyy HH:mm')))}</p>`,
+        </table>`,
     });
-  };
-
-  const handlePrint = async () => {
-    const html = buildPrintHtml();
-    if (!html) return;
-    try {
-      await printReport(html);
-    } catch (e) {
-      console.error('[SupplierStatementReport] print failed:', e);
-    }
-  };
-
-  const handleSavePdf = async () => {
-    const html = buildPrintHtml();
-    if (!html) return;
-    try {
-      await saveReportPdf(html, `ContaCorrente_${selectedSupplierData?.name}_${format(new Date(), 'yyyyMMdd')}`);
-    } catch (e) {
-      console.error('[SupplierStatementReport] save pdf failed:', e);
-    }
   };
 
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Truck className="w-5 h-5" />
-            {t.supplierStatementUi.title}
-          </CardTitle>
-          <CardDescription>
-            {t.supplierStatementUi.description}
-          </CardDescription>
+          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Truck className="w-5 h-5" />
+                {t.supplierStatementUi.title}
+              </CardTitle>
+              <CardDescription>{t.supplierStatementUi.description}</CardDescription>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={() => void printReport(buildPrintHtml())} disabled={!selectedSupplier || loading}>
+                <Printer className="w-4 h-4 mr-2" />
+                {t.reportsUi.print}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void saveReportPdf(buildPrintHtml(), `ContaCorrente_${selectedSupplierData?.name || 'fornecedor'}_${format(new Date(), 'yyyyMMdd')}`)}
+                disabled={!selectedSupplier || loading}
+              >
+                <FileDown className="w-4 h-4 mr-2" />
+                {t.reportsUi.savePdf}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void exportReportExcel(excelData, `ContaCorrente_${selectedSupplierData?.name || 'fornecedor'}_${format(new Date(), 'yyyyMMdd')}`, {
+                  title: t.supplierStatementUi.title,
+                  subtitle: `${selectedSupplierData?.name || ''} — ${dateFrom} — ${dateTo}`,
+                })}
+                disabled={!selectedSupplier || loading || excelData.length === 0}
+              >
+                <Download className="w-4 h-4 mr-2" />
+                {t.reportsUi.exportExcel}
+              </Button>
+            </div>
+          </div>
         </CardHeader>
         <CardContent>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="md:col-span-2">
               <Label>{t.supplierStatementUi.supplier}</Label>
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-                <Input
-                  placeholder={t.supplierStatementUi.searchSupplier}
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="pl-9 mb-2"
-                />
+              <div className="flex gap-2">
+                <div className="relative flex-1">
+                  <Search className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    className="pl-8"
+                    placeholder={t.supplierStatementUi.searchSupplier}
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                  />
+                </div>
+                <Select value={selectedSupplier} onValueChange={setSelectedSupplier}>
+                  <SelectTrigger className="w-[220px]">
+                    <SelectValue placeholder={t.supplierStatementUi.selectSupplier} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {filteredSuppliers.map((s) => (
+                      <SelectItem key={s.id} value={s.id}>
+                        {s.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
-              <Select value={selectedSupplier} onValueChange={setSelectedSupplier}>
-                <SelectTrigger>
-                  <SelectValue placeholder={t.supplierStatementUi.selectSupplier} />
-                </SelectTrigger>
-                <SelectContent>
-                  {filteredSuppliers.map(supplier => (
-                    <SelectItem key={supplier.id} value={supplier.id}>
-                      {supplier.name} ({supplier.nif})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
             </div>
-            <div>
-              <Label>{t.reportsUi.dateFrom}</Label>
-              <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
-            </div>
-            <div>
-              <Label>{t.reportsUi.dateTo}</Label>
-              <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
-            </div>
+            {!shared && (
+              <>
+                <div>
+                  <Label>{t.reportsUi.dateFrom}</Label>
+                  <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+                </div>
+                <div>
+                  <Label>{t.reportsUi.dateTo}</Label>
+                  <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+                </div>
+              </>
+            )}
           </div>
-          
-          {selectedSupplierData && (
-            <div className="mt-4 p-4 bg-muted/50 rounded-lg">
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-                <div>
-                  <p className="text-sm text-muted-foreground">{t.supplierStatementUi.supplier}</p>
-                  <p className="font-semibold">{selectedSupplierData.name}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-muted-foreground">{t.reportsUi.nif}</p>
-                  <p className="font-semibold">{selectedSupplierData.nif}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-muted-foreground">{t.supplierStatementUi.contact}</p>
-                  <p className="font-semibold">{selectedSupplierData.contactPerson || t.common.dash}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-muted-foreground">{t.supplierStatementUi.paymentTerms}</p>
-                  <p className="font-semibold">{(selectedSupplierData.paymentTerms || t.common.dash).replace('_', ' ')}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-muted-foreground">{t.reportsUi.balance}</p>
-                  <p className={`font-semibold ${currentBalance > 0 ? 'text-orange-500' : 'text-green-500'}`}>
-                    {formatCurrency(currentBalance)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
         </CardContent>
       </Card>
 
-      {selectedSupplier && (
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>{t.reportsUi.moves}</CardTitle>
-              <div className="flex gap-2">
-                <Button variant="outline" size="sm" onClick={() => void handleExport()} className="no-print">
-                  <Download className="w-4 h-4 mr-2" />
-                  Excel
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => void handleSavePdf()} className="no-print" disabled={statementEntries.length === 0}>
-                  <FileDown className="w-4 h-4 mr-2" />
-                  {t.reportsUi.savePdf}
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => void handlePrint()} className="no-print" disabled={statementEntries.length === 0}>
-                  <Printer className="w-4 h-4 mr-2" />
-                  {t.reportsUi.print}
-                </Button>
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {loading ? (
-              <div className="flex justify-center py-8">
-                <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-              </div>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>{t.common.date}</TableHead>
-                    <TableHead>{t.reportsUi.type}</TableHead>
-                    <TableHead>{t.reportsUi.reference}</TableHead>
-                    <TableHead>{t.common.description}</TableHead>
-                    <TableHead className="text-right">{t.supplierStatementUi.debitPayment}</TableHead>
-                    <TableHead className="text-right">{t.supplierStatementUi.creditPurchase}</TableHead>
-                    <TableHead className="text-right">{t.reportsUi.balance}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {statementEntries.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
-                        Nenhum movimento encontrado para o período seleccionado
-                      </TableCell>
-                    </TableRow>
-                  ) : (
-                    <>
-                      {statementEntries.map((entry) => (
-                        <TableRow key={entry.id}>
-                          <TableCell>
-                            {formatDisplayDate(entry.date?.split('T')[0] || entry.date, 'pt-AO')}
-                          </TableCell>
-                          <TableCell>{getTypeBadge(entry.type)}</TableCell>
-                          <TableCell className="font-mono text-sm">{entry.reference}</TableCell>
-                          <TableCell>{entry.description}</TableCell>
-                          <TableCell className="text-right text-green-500">
-                            {entry.debit > 0 ? formatCurrency(entry.debit) : '-'}
-                          </TableCell>
-                          <TableCell className="text-right text-orange-500">
-                            {entry.credit > 0 ? formatCurrency(entry.credit) : '-'}
-                          </TableCell>
-                          <TableCell className={`text-right font-medium ${entry.balance > 0 ? 'text-orange-500' : 'text-green-500'}`}>
-                            {formatCurrency(entry.balance)}
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                      <TableRow className="bg-muted/50 font-bold">
-                        <TableCell colSpan={4}>TOTAIS</TableCell>
-                        <TableCell className="text-right text-green-500">
-                          {formatCurrency(totals.debit)}
-                        </TableCell>
-                        <TableCell className="text-right text-orange-500">
-                          {formatCurrency(totals.credit)}
-                        </TableCell>
-                        <TableCell className={`text-right ${totals.credit - totals.debit > 0 ? 'text-orange-500' : 'text-green-500'}`}>
-                          {formatCurrency(totals.credit - totals.debit)}
-                        </TableCell>
-                      </TableRow>
-                    </>
-                  )}
-                </TableBody>
-              </Table>
-            )}
-          </CardContent>
-        </Card>
+      {selectedSupplierData && (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <Card><CardContent className="pt-4"><p className="text-xs text-muted-foreground">{labels.openingBalance}</p><p className="text-lg font-semibold">{formatCurrency(openingBalance)}</p></CardContent></Card>
+          <Card><CardContent className="pt-4"><p className="text-xs text-muted-foreground">{t.reportsUi.debit}</p><p className="text-lg font-semibold text-red-600">{formatCurrency(periodDebit)}</p></CardContent></Card>
+          <Card><CardContent className="pt-4"><p className="text-xs text-muted-foreground">{t.reportsUi.credit}</p><p className="text-lg font-semibold text-green-600">{formatCurrency(periodCredit)}</p></CardContent></Card>
+          <Card><CardContent className="pt-4"><p className="text-xs text-muted-foreground">{t.reportsUi.balance}</p><p className="text-lg font-semibold">{formatCurrency(closingBalance)}</p></CardContent></Card>
+        </div>
       )}
+
+      <Card>
+        <CardContent className="pt-6">
+          {loading ? (
+            <div className="flex items-center justify-center py-12 text-muted-foreground gap-2">
+              <Loader2 className="h-5 w-5 animate-spin" />
+              {t.common.loading}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t.common.date}</TableHead>
+                  <TableHead>{t.reportsUi.type}</TableHead>
+                  <TableHead>{t.reportsUi.reference}</TableHead>
+                  <TableHead>{t.common.description}</TableHead>
+                  <TableHead className="text-right">{t.reportsUi.debit}</TableHead>
+                  <TableHead className="text-right">{t.reportsUi.credit}</TableHead>
+                  <TableHead className="text-right">{t.reportsUi.balance}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {!selectedSupplier ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
+                      {t.supplierStatementUi.selectSupplier}
+                    </TableCell>
+                  </TableRow>
+                ) : lines.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
+                      {t.common.noResults}
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  lines.map((entry) => (
+                    <TableRow key={`${entry.type}-${entry.id}`}>
+                      <TableCell>{safeDate(entry.date)}</TableCell>
+                      <TableCell>{typeBadge(entry.type, t)}</TableCell>
+                      <TableCell className="font-mono text-sm">{entry.reference}</TableCell>
+                      <TableCell>{entry.description}</TableCell>
+                      <TableCell className="text-right">{entry.debit > 0 ? formatCurrency(entry.debit) : '-'}</TableCell>
+                      <TableCell className="text-right">{entry.credit > 0 ? formatCurrency(entry.credit) : '-'}</TableCell>
+                      <TableCell className="text-right font-medium">{formatCurrency(entry.balance)}</TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

@@ -45,7 +45,16 @@ function journalThroughEndJoinSql({ alias = 'je_close', endDateParam, extraAnd =
   return `LEFT JOIN journal_entries ${a} ON ${a}.id = jel.journal_entry_id AND ${a}.is_posted = true AND ${a}.entry_date <= ${endDateParam}${extraAnd}`;
 }
 
+/** Posted journals before the period start — used for TB opening at start_date. */
+function journalBeforeStartJoinSql({ alias = 'je_open', startDateParam, extraAnd = '' }) {
+  const a = String(alias || 'je_open').replace(/[^a-zA-Z0-9_]/g, '') || 'je_open';
+  return `LEFT JOIN journal_entries ${a} ON ${a}.id = jel.journal_entry_id AND ${a}.is_posted = true AND ${a}.entry_date < ${startDateParam}${extraAnd}`;
+}
+
 module.exports = {
   journalFilteredSumSql,
   journalThroughEndJoinSql,
+  journalBeforeStartJoinSql,
+  natureClosingSql,
+  movementSumExprs,
 };

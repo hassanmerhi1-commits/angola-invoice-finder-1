@@ -1,7 +1,8 @@
 /**
  * Customer receivables rows for reports, payments UI, and daily checklist.
+ * Debit open items = customer owes us; credit open items (NC / advances) reduce the balance.
  */
-const { OPEN_ITEM_IS_DEBIT_SQL } = require('./openItemsSql');
+const { openItemDebitAmountCase, openItemIsDebitSql } = require('./sqlDialect');
 
 function daysAgoIso(days) {
   const d = new Date();
@@ -29,20 +30,21 @@ async function listCustomerReceivables(db, options = {}) {
   const since = sinceDays != null ? daysAgoIso(sinceDays) : null;
   const openLimit = options.openLimit ?? 500;
   const orphanLimit = options.orphanLimit ?? 200;
+  const signedRemaining = openItemDebitAmountCase(db, 'oi', 'remaining_amount');
+  const isDebit = openItemIsDebitSql(db, 'oi');
 
   const openParams = [];
   let openQuery = `
     SELECT oi.id, oi.entity_id, oi.document_id, oi.document_number, oi.document_date, oi.due_date,
-           oi.remaining_amount, oi.original_amount, oi.document_type,
+           (${signedRemaining}) AS remaining_amount, oi.original_amount, oi.document_type,
            COALESCE(NULLIF(TRIM(c.name), ''), NULLIF(TRIM(s.customer_name), ''), 'Cliente') AS client_name,
            COALESCE(c.nif, s.customer_nif, '') AS client_nif
     FROM open_items oi
     LEFT JOIN clients c ON c.id = oi.entity_id
     LEFT JOIN sales s ON s.id = oi.document_id
     WHERE oi.entity_type = 'customer'
-      AND ${OPEN_ITEM_IS_DEBIT_SQL}
       AND oi.status != 'cleared'
-      AND oi.remaining_amount > 0.01`;
+      AND ABS(COALESCE(oi.remaining_amount, 0)) > 0.01`;
 
   if (since) {
     openParams.push(since);
@@ -64,20 +66,23 @@ async function listCustomerReceivables(db, options = {}) {
     let orphanQuery = `
       SELECT s.id, c.id AS entity_id, s.id AS document_id, s.invoice_number AS document_number,
              date(s.created_at) AS document_date, s.due_date,
-             s.total AS remaining_amount, s.total AS original_amount, 'sale' AS document_type,
+             GREATEST(COALESCE(s.total, 0) - COALESCE(s.amount_paid, 0), 0) AS remaining_amount,
+             s.total AS original_amount, 'sale' AS document_type,
              COALESCE(NULLIF(TRIM(s.customer_name), ''), c.name, 'Cliente') AS client_name,
              COALESCE(s.customer_nif, c.nif, '') AS client_nif
       FROM sales s
       INNER JOIN clients c ON (
         (TRIM(COALESCE(s.client_id, '')) != '' AND c.id = s.client_id)
         OR (
-          TRIM(COALESCE(s.customer_nif, '')) != ''
+          TRIM(COALESCE(s.client_id, '')) = ''
+          AND TRIM(COALESCE(s.customer_nif, '')) != ''
+          AND TRIM(COALESCE(s.customer_nif, '')) NOT IN ('999999999', '9999999999', '000000000', '0000000000')
           AND TRIM(COALESCE(c.nif, '')) = TRIM(s.customer_nif)
         )
       )
       LEFT JOIN open_items oi ON oi.document_id = s.id
         AND oi.entity_type = 'customer'
-        AND ${OPEN_ITEM_IS_DEBIT_SQL}
+        AND ${isDebit}
       WHERE s.status = 'completed'
         AND COALESCE(s.total, 0) > 0.01
         AND (

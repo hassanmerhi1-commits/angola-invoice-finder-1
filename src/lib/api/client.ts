@@ -2129,9 +2129,10 @@ export const api = {
       if (endDate) params.append('end_date', endDate);
       return apiFetch<any>(`/chart-of-accounts/${id}/balance?${params}`);
     },
-    getBalanceSheet: (asOf: string, previousAsOf?: string) => {
+    getBalanceSheet: (asOf: string, previousAsOf?: string, branchId?: string) => {
       const params = new URLSearchParams({ as_of: asOf });
       if (previousAsOf) params.append('previous_as_of', previousAsOf);
+      if (branchId) params.append('branchId', branchId);
       return apiFetch<{ as_of: string; previous_as_of: string | null; rows: any[] }>(
         `/chart-of-accounts/reports/balance-sheet?${params}`,
       );

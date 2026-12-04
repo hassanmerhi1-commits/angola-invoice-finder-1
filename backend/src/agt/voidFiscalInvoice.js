@@ -248,6 +248,13 @@ async function voidFiscalInvoice(invoiceId, options = {}) {
       [agtResult.agtStatus || 'voided', invoiceId],
     );
 
+    try {
+      const { deleteTaxSummaries } = require('../lib/taxSummaries');
+      await deleteTaxSummaries(client, 'sale', invoiceId);
+    } catch (taxErr) {
+      console.warn('[VOID] tax summary cleanup skipped:', taxErr.message);
+    }
+
     await auditLog(client, {
       tableName: 'sales',
       recordId: invoiceId,

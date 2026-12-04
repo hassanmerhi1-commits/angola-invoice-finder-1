@@ -3,7 +3,8 @@ import { useBranchScope } from '@/hooks/useBranchScope';
 import { useSales, useCategories } from '@/hooks/useERP';
 import { lineUnitCost, useReportProducts } from '@/hooks/useReportProducts';
 import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
-import { creditNotesToNegativeSales, debitNotesToSales } from '@/lib/reports/netSales';
+import { creditNotesToNegativeSales, debitNotesToSales, isAdjustmentRow } from '@/lib/reports/netSales';
+import { timestampLocalDate } from '@/lib/workingDayAccess';
 import { Sale, SaleItem, Product } from '@/types/erp';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -93,13 +94,7 @@ export function DailySalesDetailReport({
 
   const isDateRange = startDate !== endDate;
 
-  const saleLocalDate = (createdAt: string) => {
-    const d = new Date(createdAt);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
+  const saleLocalDate = (createdAt: string) => timestampLocalDate(createdAt);
 
   const daySales = [
     ...sales.filter((sale) => sale.status === 'completed' && saleLocalDate(sale.createdAt) >= startDate && saleLocalDate(sale.createdAt) <= endDate),
@@ -143,7 +138,7 @@ export function DailySalesDetailReport({
         const subtotalWithoutIVA = Number(item.subtotal) || 0;
         const storedTax = Number(item.taxAmount);
         const ivaAmount =
-          Number.isFinite(storedTax) && storedTax > 0
+          Number.isFinite(storedTax) && Math.abs(storedTax) > 0.0001
             ? storedTax
             : subtotalWithoutIVA * ((Number(item.taxRate) || 0) / 100);
         const profit = subtotalWithoutIVA - totalCost;
@@ -233,7 +228,7 @@ export function DailySalesDetailReport({
     b.subtotalWithIVA - a.subtotalWithIVA
   );
 
-  // Calculate totals
+  // Product-table totals (respect IVA/category/SKU filters).
   const totals = {
     quantity: aggregatedItems.reduce((sum, item) => sum + item.quantity, 0),
     cost: aggregatedItems.reduce((sum, item) => sum + item.cost, 0),
@@ -242,6 +237,26 @@ export function DailySalesDetailReport({
     subtotalWithIVA: aggregatedItems.reduce((sum, item) => sum + item.subtotalWithIVA, 0),
     profit: aggregatedItems.reduce((sum, item) => sum + item.profit, 0),
   };
+
+  // Transaction-table footer always matches the listed invoices (not product filters).
+  const transactionTotals = useMemo(() => {
+    return daySales.reduce(
+      (acc, sale) => {
+        const subtotal =
+          Number(sale.subtotal) ||
+          (sale.items || []).reduce((sum, item) => sum + (Number(item.subtotal) || 0), 0);
+        const iva =
+          Number(sale.taxAmount) ||
+          (sale.items || []).reduce((sum, item) => sum + (Number(item.taxAmount) || 0), 0);
+        return {
+          subtotalWithoutIVA: acc.subtotalWithoutIVA + subtotal,
+          ivaAmount: acc.ivaAmount + iva,
+          subtotalWithIVA: acc.subtotalWithIVA + (Number(sale.total) || subtotal + iva),
+        };
+      },
+      { subtotalWithoutIVA: 0, ivaAmount: 0, subtotalWithIVA: 0 },
+    );
+  }, [daySales]);
 
   const profitMargin = totals.subtotalWithoutIVA > 0 
     ? (totals.profit / totals.subtotalWithoutIVA) * 100 
@@ -600,7 +615,7 @@ export function DailySalesDetailReport({
                   <TrendingUp className="w-5 h-5 text-muted-foreground" />
                   <div>
                     <p className="text-xs text-muted-foreground">Transações</p>
-                    <p className="text-lg font-bold">{daySales.length}</p>
+                    <p className="text-lg font-bold">{daySales.filter((s) => !isAdjustmentRow(s.id)).length}</p>
                   </div>
                 </div>
               </CardContent>
@@ -724,9 +739,9 @@ export function DailySalesDetailReport({
               <TableFooter>
                 <TableRow>
                   <TableCell colSpan={4} className="font-bold">{t.common.total}</TableCell>
-                  <TableCell className="text-right font-bold">{formatCurrency(totals.subtotalWithoutIVA)}</TableCell>
-                  <TableCell className="text-right font-bold">{formatCurrency(totals.ivaAmount)}</TableCell>
-                  <TableCell className="text-right font-bold">{formatCurrency(totals.subtotalWithIVA)}</TableCell>
+                  <TableCell className="text-right font-bold">{formatCurrency(transactionTotals.subtotalWithoutIVA)}</TableCell>
+                  <TableCell className="text-right font-bold">{formatCurrency(transactionTotals.ivaAmount)}</TableCell>
+                  <TableCell className="text-right font-bold">{formatCurrency(transactionTotals.subtotalWithIVA)}</TableCell>
                 </TableRow>
               </TableFooter>
             </Table>
