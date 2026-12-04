@@ -59,6 +59,7 @@ import { cn } from '@/lib/utils';
 import {
   parseStockEntryExcelFile,
   downloadStockEntryImportTemplate,
+  exportStockAdjustExcel,
   type ExcelStockEntryLine,
 } from '@/lib/excel';
 import { ExcelImportDialog } from '@/components/import/ExcelImportDialog';
@@ -71,6 +72,7 @@ import {
   ensureRowsForIndex,
   filterProductsForSearch,
   findProductForStockEntryImport,
+  findProductByCodeOrBarcode,
   findProductForBranchSku,
   getProductStockAtBranch,
   newLineRowId,
@@ -825,13 +827,15 @@ export function StockEntryDialog({
 
       data.forEach((row, index) => {
         const codigo = String(row.codigo || '').trim();
-        if (!codigo) {
+        const barcode = String(row.barcode || '').trim();
+        if (!codigo && !barcode) {
           errors.push({ row: index + 2, errors: [t.stockEntryUi.importErrorCodeRequired] });
           return;
         }
         // Missing catalog products are auto-created on Import — do not block.
         valid.push({
           codigo,
+          barcode: barcode || undefined,
           descricao: row.descricao,
           quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 0,
           custo: Math.max(0, row.custo || 0),
@@ -850,22 +854,33 @@ export function StockEntryDialog({
       const importQty = (qty: number) => (qty > 0 ? qty : 1);
       let catalog = [...productsForImport];
 
-      const missingRows = data.filter(
-        (row) => !findProductForStockEntryImport(catalog, row.codigo, entryBranchId, row.descricao),
-      );
+      const matchImportRow = (list: typeof catalog, row: ExcelStockEntryLine) => {
+        const byCode = row.codigo
+          ? findProductForStockEntryImport(list, row.codigo, entryBranchId, row.descricao)
+          : undefined;
+        if (byCode) return byCode;
+        if (row.barcode) return findProductByCodeOrBarcode(list, row.barcode, entryBranchId);
+        if (!row.codigo && row.descricao) {
+          return findProductForStockEntryImport(list, '', entryBranchId, row.descricao);
+        }
+        return undefined;
+      };
+
+      const missingRows = data.filter((row) => !matchImportRow(catalog, row));
       let createdCount = 0;
 
       if (missingRows.length > 0) {
         const uniqueMissing = new Map<string, ExcelStockEntryLine>();
         for (const row of missingRows) {
-          const key = normalizeSearchText(row.codigo);
+          const key = normalizeSearchText(row.codigo || row.barcode || '');
           if (key && !uniqueMissing.has(key)) uniqueMissing.set(key, row);
         }
         // Do not invent IVA 5% on auto-create — new products without IVA are skipped;
         // existing SKUs keep their stored rate via batch update (no taxRate field).
         const payload = Array.from(uniqueMissing.values()).map((row) => ({
-          sku: row.codigo,
-          name: String(row.descricao || '').trim() || row.codigo,
+          sku: row.codigo || row.barcode,
+          barcode: row.barcode || undefined,
+          name: String(row.descricao || '').trim() || row.codigo || row.barcode,
           category: 'GERAL',
           price: 0,
           cost: Math.max(0, row.custo || 0),
@@ -890,16 +905,11 @@ export function StockEntryDialog({
       }>();
 
       for (const row of data) {
-        const matched = findProductForStockEntryImport(
-          catalog,
-          row.codigo,
-          entryBranchId,
-          row.descricao,
-        );
+        const matched = matchImportRow(catalog, row);
         const catalogProduct = matched
           ? (findProductForBranchSku(catalog, matched.sku, entryBranchId) ?? matched)
           : undefined;
-        const skuKey = normalizeSearchText(catalogProduct?.sku || row.codigo);
+        const skuKey = normalizeSearchText(catalogProduct?.sku || row.codigo || row.barcode || '');
         if (!skuKey) continue;
 
         const qty = importQty(row.quantidade);
@@ -921,7 +931,7 @@ export function StockEntryDialog({
             quantity: qty,
             cost,
             taxRate,
-            search: catalogProduct ? '' : String(row.codigo || '').trim(),
+            search: catalogProduct ? '' : String(row.codigo || row.barcode || '').trim(),
           });
         }
       }
@@ -999,6 +1009,31 @@ export function StockEntryDialog({
     setImportDialogOpen(true);
     if (importCatalogBranchRef.current !== entryBranchId) void loadImportCatalog();
   }, [entryBranchId, loadImportCatalog, toast, t.stockEntryUi]);
+
+  const exportLinesExcel = useCallback(() => {
+    const rows = form.lines
+      .map((line) => {
+        const product = line.productId ? productsById.get(line.productId) : undefined;
+        if (!product && !String(line.search || '').trim()) return null;
+        return {
+          codigo: product?.sku || String(line.search || '').trim(),
+          barcode: product?.barcode || '',
+          descricao: product?.name || '',
+          quantidade: line.quantity,
+          custo: line.cost,
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => !!row);
+    if (rows.length === 0) {
+      toast({
+        variant: 'destructive',
+        title: t.stockEntryUi.noItemsTitle,
+        description: t.stockEntryUi.exportEmpty,
+      });
+      return;
+    }
+    exportStockAdjustExcel(rows, `ajuste_entrada_${form.entryDate || 'linhas'}.xlsx`, { includeCost: true });
+  }, [form.lines, form.entryDate, productsById, toast, t.stockEntryUi]);
 
   const handleProductKeyDown = (
     e: React.KeyboardEvent<HTMLInputElement>,
@@ -1242,6 +1277,10 @@ export function StockEntryDialog({
               <Button type="button" variant="outline" size="sm" className="h-7 text-xs px-2" onClick={openImportDialog}>
                 <FileSpreadsheet className="h-3.5 w-3.5 mr-1" />
                 {t.stockEntryUi.importExcel}
+              </Button>
+              <Button type="button" variant="outline" size="sm" className="h-7 text-xs px-2" onClick={exportLinesExcel}>
+                <FileSpreadsheet className="h-3.5 w-3.5 mr-1" />
+                {t.stockEntryUi.exportExcel}
               </Button>
               {onAddProduct ? (
                 <Button type="button" variant="outline" size="sm" className="h-7 text-xs px-2" onClick={onAddProduct}>
@@ -1797,6 +1836,7 @@ export function StockEntryDialog({
         catalogSize={productsForImport.length}
         columns={[
           { key: 'codigo', label: t.stockEntryUi.colCode },
+          { key: 'barcode', label: t.stockEntryUi.colBarcode },
           { key: 'descricao', label: t.stockEntryUi.colProduct },
           { key: 'quantidade', label: t.stockEntryUi.colQty },
           { key: 'custo', label: t.stockEntryUi.colCost },

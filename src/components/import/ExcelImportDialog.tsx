@@ -442,6 +442,7 @@ export function ExcelImportDialog<T>({
                             <SelectContent className="z-[400]">
                               <SelectItem value="_none">{t.importUi.notUsed}</SelectItem>
                               <SelectItem value="codigo">{t.stockEntryUi.colCode}</SelectItem>
+                              <SelectItem value="barcode">{t.stockEntryUi.colBarcode}</SelectItem>
                               <SelectItem value="descricao">{t.stockEntryUi.colProduct}</SelectItem>
                               <SelectItem value="quantidade">{t.stockEntryUi.colQty}</SelectItem>
                               <SelectItem value="custo">{t.stockEntryUi.colCost}</SelectItem>

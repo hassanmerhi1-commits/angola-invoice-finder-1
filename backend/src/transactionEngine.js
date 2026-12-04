@@ -2233,7 +2233,19 @@ async function processSale(client, saleData) {
   requireParam(branchId, 'branchId');
   requireParam(cashierId, 'cashierId');
   if (!items || items.length === 0) throw new Error('Venda deve ter pelo menos um item');
+  for (const item of items) {
+    const unitPrice = Number(item.unitPrice ?? item.unit_price);
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      const label = String(
+        item.productName || item.product_name || item.sku || item.productId || item.product_id || '?',
+      ).trim();
+      throw new Error(`Preço de venda deve ser maior que zero (${label})`);
+    }
+  }
   const totalAmount = requirePositive(total, 'total');
+  if (totalAmount <= 0) {
+    throw new Error(`total deve ser maior que zero (recebido: ${total})`);
+  }
   const saleAmounts = resolveSaleJournalAmounts({
     subtotal, taxAmount, discount, total: totalAmount,
   });

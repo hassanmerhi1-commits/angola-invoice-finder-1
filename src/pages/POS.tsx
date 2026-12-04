@@ -383,9 +383,16 @@ export default function POS() {
 
   const addProductToCart = useCallback(
     (product: Product) => {
+      const priced = toPricedProduct(product);
+      if (!(Number(priced.price) > 0)) {
+        toast.error(t.posUi.zeroPriceBlocked, {
+          description: `${product.name} · ${t.posUi.code}: ${product.sku || product.id}`,
+        });
+        return;
+      }
       const parsedQty = parseFloat(pendingQty);
       const qty = Number.isFinite(parsedQty) && parsedQty > 0 && parsedQty < 1000 ? parsedQty : 1;
-      cart.addItem(toPricedProduct(product), qty);
+      cart.addItem(priced, qty);
       setSelectedCartProductId(product.id);
       toast.success(t.posUi.itemAdded.replace('{name}', product.name));
       setPendingQty('1');
@@ -466,7 +473,14 @@ export default function POS() {
       setPendingQty('1');
       const product = findPosProductByCode(products, code);
       if (product) {
-        cart.addItem(toPricedProduct(product));
+        const priced = toPricedProduct(product);
+        if (!(Number(priced.price) > 0)) {
+          toast.error(t.posUi.zeroPriceBlocked, {
+            description: `${product.name} · ${t.posUi.code}: ${code}`,
+          });
+          return;
+        }
+        cart.addItem(priced);
         setSelectedCartProductId(product.id);
         setFocusCartQtyProductId(product.id);
         setLastScannedBarcode(code);
@@ -512,11 +526,18 @@ export default function POS() {
       return;
     }
     if (cart.items.length > 0) {
+      const zeroPrice = cart.items.find((item) => !(Number(item.product.price) > 0));
+      if (zeroPrice) {
+        toast.error(t.posUi.zeroPriceLineBlocked, {
+          description: `${zeroPrice.product.name} · ${t.posUi.code}: ${zeroPrice.product.sku || zeroPrice.product.id}`,
+        });
+        return;
+      }
       setCheckoutOpen(true);
     } else {
       toast.info(t.posUi.emptyCart, { description: t.posUi.addProductsToCheckout });
     }
-  }, [completingSale, canSellOnOpenShift, mustClosePriorDay, cart.items.length, t.posUi]);
+  }, [completingSale, canSellOnOpenShift, mustClosePriorDay, cart.items, t.posUi]);
 
   const handleClearCart = useCallback(() => {
     if (cart.items.length > 0) {

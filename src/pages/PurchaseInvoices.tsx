@@ -14,6 +14,7 @@ import {
 } from '@/lib/purchaseInvoiceDraft';
 import { localISODate } from '@/lib/workingDayAccess';
 import { useInventoryGrid } from '@/hooks/useInventoryGrid';
+import { BranchQtyPeek } from '@/components/inventory/BranchStockDetail';
 import { resolveUserBranch, branchIdsEquivalent } from '@/lib/branchAccess';
 import { useBranchScope } from '@/hooks/useBranchScope';
 import { useTableRefreshListener } from '@/hooks/useRealtimeSyncBridge';
@@ -402,6 +403,7 @@ function ProductPickerDialog({
   const { t, language } = useTranslation();
   const uiLocale = language === 'pt' ? 'pt-AO' : 'en-US';
   const [search, setSearch] = useState('');
+  const [peekId, setPeekId] = useState('');
   useEffect(() => {
     if (open) setSearch(initialSearch);
   }, [open, initialSearch]);
@@ -423,9 +425,11 @@ function ProductPickerDialog({
     return [hit, ...next];
   }, [products, search, priorityProductId]);
 
+  const peek = filtered.find((p) => p.id === peekId) || filtered[0] || null;
+
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="flex max-h-[85vh] max-w-4xl flex-col overflow-hidden">
+      <DialogContent className="flex max-h-[85vh] max-w-5xl flex-col overflow-hidden">
         <DialogHeader>
           <DialogTitle className="flex items-center justify-between">
             <span>{t.purchaseInvoicesUi.productListTitle}</span>
@@ -440,7 +444,8 @@ function ProductPickerDialog({
           onChange={e => setSearch(e.target.value)}
           autoFocus
         />
-        <div className="min-h-[12rem] flex-1 overflow-auto">
+        <div className="flex min-h-0 flex-1 gap-2">
+        <div className="min-h-[12rem] min-w-0 flex-1 overflow-auto">
           <Table>
             <TableHeader>
               <TableRow>
@@ -460,8 +465,9 @@ function ProductPickerDialog({
                   key={p.id}
                   className={cn(
                     'cursor-pointer hover:bg-accent',
-                    p.id === priorityProductId && 'bg-accent/70',
+                    (p.id === peek?.id || p.id === priorityProductId) && 'bg-accent/70',
                   )}
+                  onMouseEnter={() => setPeekId(p.id)}
                   onClick={() => { onSelect(p); onClose(); }}
                 >
                   <TableCell className="font-mono text-xs">{p.sku}</TableCell>
@@ -527,6 +533,12 @@ function ProductPickerDialog({
               )}
             </TableBody>
           </Table>
+        </div>
+        <BranchQtyPeek
+          sku={peek?.sku}
+          productId={peek?.id}
+          className="w-52 shrink-0 self-stretch overflow-hidden rounded-md border bg-background"
+        />
         </div>
       </DialogContent>
     </Dialog>

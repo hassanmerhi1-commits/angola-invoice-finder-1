@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Product, Branch } from '@/types/erp';
 import { Card, CardContent } from '@/components/ui/card';
 import {
@@ -251,6 +251,88 @@ export function BranchStockDetail({
           </TableFooter>
         )}
       </Table>
+    </div>
+  );
+}
+
+/** Compact branch qty list for product pickers (purchase + sales invoice). */
+export function BranchQtyPeek({
+  sku,
+  productId,
+  className,
+}: {
+  sku?: string;
+  productId?: string;
+  className?: string;
+}) {
+  const { t, language } = useTranslation();
+  const ui = t.inventoryPageUi.branchStockDetail;
+  const uiLocale = language === 'pt' ? 'pt-AO' : 'en-US';
+  const [rows, setRows] = useState<BranchStockRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const code = String(sku || '').trim();
+
+  useEffect(() => {
+    if (!code) {
+      setRows([]);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        const apiRows = await loadStockBySkuCached(code, productId);
+        if (cancelled) return;
+        const merged = mergeBranchStockRows(apiRows, []);
+        merged.sort((a, b) => a.branchName.localeCompare(b.branchName, uiLocale));
+        setRows(merged);
+      } catch {
+        if (!cancelled) setRows([]);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [code, productId, uiLocale]);
+
+  const total = rows.reduce((sum, row) => sum + row.stock, 0);
+
+  let body: ReactNode;
+  if (!code) {
+    body = <p className="px-2 py-3 text-[11px] text-muted-foreground">{ui.selectProduct}</p>;
+  } else if (loading && rows.length === 0) {
+    body = <p className="px-2 py-3 text-[11px] text-muted-foreground">{t.common.loading}</p>;
+  } else if (rows.length === 0) {
+    body = <p className="px-2 py-3 text-[11px] text-muted-foreground">{ui.noBranches}</p>;
+  } else {
+    body = (
+      <ul className="max-h-52 overflow-auto">
+        {rows.map((row) => (
+          <li key={row.branchId} className="flex items-center justify-between gap-2 px-2 py-0.5 text-[11px]">
+            <span className="truncate" title={row.branchName}>{row.branchName}</span>
+            <span className="shrink-0 font-mono tabular-nums">{row.stock}</span>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <div className={className}>
+      <div className="flex items-center justify-between border-b bg-muted/50 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <span>{ui.colBranch}</span>
+        <span>{ui.colQuantity}</span>
+      </div>
+      {body}
+      {rows.length > 0 && (
+        <div className="flex items-center justify-between border-t px-2 py-1 text-[11px] font-semibold">
+          <span>{ui.footerTotal}</span>
+          <span className="font-mono tabular-nums">{total}</span>
+        </div>
+      )}
     </div>
   );
 }

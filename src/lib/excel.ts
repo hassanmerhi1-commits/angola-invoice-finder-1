@@ -418,6 +418,7 @@ export function validateImportedProducts(products: ExcelProduct[]): {
 
 export interface ExcelStockEntryLine {
   codigo: string;
+  barcode?: string;
   descricao?: string;
   quantidade: number;
   custo: number;
@@ -506,6 +507,11 @@ function pickSpreadsheetField(row: Record<string, unknown>, aliases: string[]): 
   return undefined;
 }
 
+function isBarcodeHeader(header: string): boolean {
+  const nk = normalizeSpreadsheetHeader(header);
+  return /(barras|barcode|ean|gtin|upc)/.test(nk);
+}
+
 /** A price, cost, or line total must not be read as a quantity. */
 function isMoneyHeader(header: string): boolean {
   const nk = normalizeSpreadsheetHeader(header);
@@ -548,9 +554,16 @@ function pickSpreadsheetQuantity(row: Record<string, unknown>): number {
 }
 
 function parseStockEntryRow(row: Record<string, unknown>): ExcelStockEntryLine {
-  const codigoRaw = pickSpreadsheetField(row, [
+  const codeRow = Object.fromEntries(
+    Object.entries(row).filter(([key]) => !isBarcodeHeader(key)),
+  );
+  const codigoRaw = pickSpreadsheetField(codeRow, [
     'Código', 'Codigo', 'codigo', 'CODIGOS', 'Codigos', 'SKU', 'sku', 'Cod', 'COD', 'Code', 'code',
     'Código Produto', 'codigo_produto', 'Ref', 'Referência', 'Referencia', 'Artigo',
+  ]);
+  const barcodeRaw = pickSpreadsheetField(row, [
+    'Código de Barras', 'Codigo de Barras', 'codigo_barras', 'Código Barras', 'Codigo Barras',
+    'Barcode', 'barcode', 'EAN', 'ean', 'GTIN', 'UPC',
   ]);
   const costRaw = pickSpreadsheetField(row, [
     'Preço Custo', 'Preco Custo', 'custo', 'Custo', 'Cost', 'cost',
@@ -562,6 +575,7 @@ function parseStockEntryRow(row: Record<string, unknown>): ExcelStockEntryLine {
 
   return {
     codigo: formatSpreadsheetCode(codigoRaw),
+    barcode: formatSpreadsheetCode(barcodeRaw) || undefined,
     descricao: descRaw != null ? String(descRaw).trim() : undefined,
     quantidade: pickSpreadsheetQuantity(row),
     custo: parseSpreadsheetNumber(costRaw),
@@ -613,7 +627,8 @@ export function suggestStockEntryMappings(columns: StockSheetColumn[]): ColumnMa
     return hit?.key || '';
   };
 
-  let codigo = take((nk) => /(codigo|sku|code|cod|ref|referencia|artigo)/.test(nk));
+  const barcode = take((nk) => /(barras|barcode|ean|gtin|upc)/.test(nk));
+  let codigo = take((nk) => /(codigo|sku|code|cod|ref|referencia|artigo)/.test(nk) && !/(barras|barcode|ean|gtin|upc)/.test(nk));
   let descricao = take((nk) => /(descricao|description|produto|nome|name|item)/.test(nk));
   const quantidade = take((nk) => /(quantidade|quantity|qtd|qty|contagem|contado|count)/.test(nk));
   const custo = take((nk) => /(custo|cost)/.test(nk));
@@ -630,7 +645,8 @@ export function suggestStockEntryMappings(columns: StockSheetColumn[]): ColumnMa
   }
 
   return [
-    { systemField: 'codigo', excelColumn: codigo, required: true },
+    { systemField: 'codigo', excelColumn: codigo, required: false },
+    { systemField: 'barcode', excelColumn: barcode, required: false },
     { systemField: 'descricao', excelColumn: descricao, required: false },
     { systemField: 'quantidade', excelColumn: quantidade, required: false },
     { systemField: 'custo', excelColumn: custo, required: false },
@@ -679,6 +695,7 @@ export async function parseStockEntryExcelFile(
             };
             return parseStockEntryRow({
               Código: getMappedValue('codigo'),
+              'Código de Barras': getMappedValue('barcode'),
               Descrição: getMappedValue('descricao'),
               Quantidade: getMappedValue('quantidade'),
               'Preço Custo': getMappedValue('custo'),
@@ -691,7 +708,7 @@ export async function parseStockEntryExcelFile(
           rows = jsonRows.map((row) => parseStockEntryRow(row));
         }
 
-        resolve(rows.filter((r) => String(r.codigo || '').trim()));
+        resolve(rows.filter((r) => String(r.codigo || '').trim() || String(r.barcode || '').trim()));
       } catch (error) {
         reject(error);
       }
@@ -712,8 +729,10 @@ export function validateImportedStockEntryLines(products: ExcelStockEntryLine[])
   products.forEach((row, index) => {
     const rowErrors: string[] = [];
 
-    if (!row.codigo.trim()) {
-      rowErrors.push('Código é obrigatório');
+    const codigo = String(row.codigo || '').trim();
+    const barcode = String(row.barcode || '').trim();
+    if (!codigo && !barcode) {
+      rowErrors.push('Código ou código de barras é obrigatório');
     }
     if (row.custo < 0) {
       rowErrors.push('Custo não pode ser negativo');
@@ -723,7 +742,8 @@ export function validateImportedStockEntryLines(products: ExcelStockEntryLine[])
       errors.push({ row: index + 2, errors: rowErrors });
     } else {
       valid.push({
-        codigo: row.codigo.trim(),
+        codigo,
+        barcode: barcode || undefined,
         descricao: row.descricao,
         quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 1,
         custo: Math.max(0, row.custo),
@@ -738,10 +758,12 @@ export function downloadStockEntryImportTemplate() {
   const templateData = [
     {
       'Código': 'PROD001',
+      'Código de Barras': '5600000000011',
       'Descrição': 'Exemplo de produto',
     },
     {
       'Código': 'PROD002',
+      'Código de Barras': '5600000000028',
       'Descrição': 'Outro produto',
     },
   ];
@@ -750,9 +772,40 @@ export function downloadStockEntryImportTemplate() {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Entrada');
 
-  ws['!cols'] = [{ wch: 14 }, { wch: 40 }];
+  ws['!cols'] = [{ wch: 14 }, { wch: 18 }, { wch: 40 }];
 
   XLSX.writeFile(wb, 'template_entrada_stock.xlsx');
+}
+
+export function exportStockAdjustExcel(
+  rows: Array<{ codigo: string; barcode?: string; descricao?: string; quantidade: number; custo?: number }>,
+  filename: string,
+  opts?: { includeCost?: boolean },
+) {
+  const includeCost = opts?.includeCost !== false;
+  const data = rows.map((row) => {
+    const out: Record<string, string | number> = {
+      'Código': row.codigo || '',
+      'Código de Barras': row.barcode || '',
+      'Descrição': row.descricao || '',
+      'Quantidade': row.quantidade,
+    };
+    if (includeCost) out['Custo'] = row.custo ?? 0;
+    return out;
+  });
+  const ws = XLSX.utils.json_to_sheet(data.length ? data : [{
+    'Código': '',
+    'Código de Barras': '',
+    'Descrição': '',
+    'Quantidade': '',
+    ...(includeCost ? { 'Custo': '' } : {}),
+  }]);
+  ws['!cols'] = includeCost
+    ? [{ wch: 14 }, { wch: 18 }, { wch: 40 }, { wch: 12 }, { wch: 12 }]
+    : [{ wch: 14 }, { wch: 18 }, { wch: 40 }, { wch: 12 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Ajuste');
+  XLSX.writeFile(wb, filename);
 }
 
 // ============ CLIENT IMPORT ============

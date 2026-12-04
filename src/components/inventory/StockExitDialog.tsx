@@ -37,6 +37,7 @@ import {
   X,
   Hash,
   StickyNote,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Product, Branch } from '@/types/erp';
 import { useBranches } from '@/hooks/useERP';
@@ -44,6 +45,12 @@ import { useToast } from '@/hooks/use-toast';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
 import { cn } from '@/lib/utils';
+import { ExcelImportDialog } from '@/components/import/ExcelImportDialog';
+import {
+  parseStockEntryExcelFile,
+  exportStockAdjustExcel,
+  type ExcelStockEntryLine,
+} from '@/lib/excel';
 import {
   DEFAULT_LINE_ROWS,
   PRODUCT_LINE_SUGGESTION_LIMIT,
@@ -54,6 +61,8 @@ import {
   filterProductsForBranch,
   filterProductsForSearch,
   findProductForBranchSku,
+  findProductForStockEntryImport,
+  findProductByCodeOrBarcode,
   newLineRowId,
   normalizeSearchText,
   remapLineProductIdsForBranch,
@@ -191,6 +200,7 @@ export function StockExitDialog({
   const { branches } = useBranches();
   const [form, setForm] = useState(emptyForm);
   const [submitting, setSubmitting] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [pickerRowId, setPickerRowId] = useState<string | null>(null);
   const [pickerHighlightIndex, setPickerHighlightIndex] = useState(0);
@@ -602,6 +612,91 @@ export function StockExitDialog({
     }));
   };
 
+  const handleImportFromExcel = useCallback(
+    async (data: ExcelStockEntryLine[]) => {
+      if (!exitBranchId || data.length === 0) return;
+      const catalog = searchableProducts;
+      let unmatched = 0;
+      const merged = new Map<string, { productId: string | null; quantity: number; search: string }>();
+
+      for (const row of data) {
+        const byCode = row.codigo
+          ? findProductForStockEntryImport(catalog, row.codigo, exitBranchId, row.descricao)
+          : undefined;
+        const matched = byCode
+          || (row.barcode ? findProductByCodeOrBarcode(catalog, row.barcode, exitBranchId) : undefined);
+        const product = matched
+          ? (findProductForBranchSku(catalog, matched.sku, exitBranchId) ?? matched)
+          : undefined;
+        if (!product) unmatched += 1;
+        const key = normalizeSearchText(product?.sku || row.codigo || row.barcode || '');
+        if (!key) continue;
+        const qty = row.quantidade > 0 ? Math.round(row.quantidade) : 1;
+        const prev = merged.get(key);
+        merged.set(key, {
+          productId: product?.id ?? prev?.productId ?? null,
+          quantity: (prev?.quantity || 0) + qty,
+          search: product ? '' : String(row.codigo || row.barcode || '').trim(),
+        });
+      }
+
+      setForm((prev) => {
+        const lines = [...prev.lines];
+        const used = new Set<string>();
+        for (const entry of merged.values()) {
+          let idx = lines.findIndex(
+            (l) => !used.has(l.rowId) && entry.productId && l.productId === entry.productId,
+          );
+          if (idx < 0) {
+            idx = lines.findIndex((l) => !l.productId && !String(l.search || '').trim() && !used.has(l.rowId));
+          }
+          if (idx < 0) {
+            lines.push(createEmptyLine());
+            idx = lines.length - 1;
+          }
+          used.add(lines[idx].rowId);
+          const stock = entry.productId ? (productsById.get(entry.productId)?.stock ?? entry.quantity) : entry.quantity;
+          lines[idx] = {
+            ...lines[idx],
+            productId: entry.productId,
+            search: entry.search,
+            quantity: entry.productId ? Math.min(entry.quantity, Math.max(1, stock)) : entry.quantity,
+          };
+        }
+        return { ...prev, lines };
+      });
+
+      const parts = [t.stockExitUi.importSuccessDesc.replace('{count}', String(merged.size))];
+      if (unmatched > 0) parts.push(t.stockExitUi.importNotFound.replace('{count}', String(unmatched)));
+      toast({ title: t.stockExitUi.importSuccess, description: parts.join(' ') });
+    },
+    [exitBranchId, searchableProducts, productsById, toast, t.stockExitUi],
+  );
+
+  const exportLinesExcel = useCallback(() => {
+    const rows = form.lines
+      .map((line) => {
+        const product = line.productId ? productsById.get(line.productId) : undefined;
+        if (!product && !String(line.search || '').trim()) return null;
+        return {
+          codigo: product?.sku || String(line.search || '').trim(),
+          barcode: product?.barcode || '',
+          descricao: product?.name || '',
+          quantidade: line.quantity,
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => !!row);
+    if (rows.length === 0) {
+      toast({
+        variant: 'destructive',
+        title: t.stockExitUi.noItemsTitle,
+        description: t.stockExitUi.exportEmpty,
+      });
+      return;
+    }
+    exportStockAdjustExcel(rows, `ajuste_saida_${form.exitDate || 'linhas'}.xlsx`, { includeCost: false });
+  }, [form.lines, form.exitDate, productsById, toast, t.stockExitUi]);
+
   const addRows = () => {
     setForm((prev) => ({
       ...prev,
@@ -772,6 +867,30 @@ export function StockExitDialog({
               </Badge>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs px-2"
+                onClick={() => {
+                  if (!exitBranchId) {
+                    toast({
+                      variant: 'destructive',
+                      title: t.stockExitUi.branchRequiredTitle,
+                      description: t.stockExitUi.branchRequiredDesc,
+                    });
+                    return;
+                  }
+                  setImportDialogOpen(true);
+                }}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 mr-1" />
+                {t.stockExitUi.importExcel}
+              </Button>
+              <Button type="button" variant="outline" size="sm" className="h-7 text-xs px-2" onClick={exportLinesExcel}>
+                <FileSpreadsheet className="h-3.5 w-3.5 mr-1" />
+                {t.stockExitUi.exportExcel}
+              </Button>
               {onAddProduct ? (
                 <Button type="button" variant="outline" size="sm" className="h-7 text-xs px-2" onClick={onAddProduct}>
                   <Package className="h-3.5 w-3.5 mr-1" />
@@ -1166,6 +1285,41 @@ export function StockExitDialog({
             dialogContentRef.current,
           )}
       </DialogContent>
+      <ExcelImportDialog<ExcelStockEntryLine>
+        open={importDialogOpen}
+        onOpenChange={setImportDialogOpen}
+        title={t.stockExitUi.importDialogTitle}
+        description={t.stockExitUi.importDialogDesc}
+        parseFile={parseStockEntryExcelFile}
+        validateData={(data) => {
+          const valid: ExcelStockEntryLine[] = [];
+          const errors: { row: number; errors: string[] }[] = [];
+          data.forEach((row, index) => {
+            const codigo = String(row.codigo || '').trim();
+            const barcode = String(row.barcode || '').trim();
+            if (!codigo && !barcode) {
+              errors.push({ row: index + 2, errors: [t.stockEntryUi.importErrorCodeRequired] });
+              return;
+            }
+            valid.push({
+              codigo,
+              barcode: barcode || undefined,
+              descricao: row.descricao,
+              quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 0,
+              custo: 0,
+            });
+          });
+          return { valid, errors };
+        }}
+        onImport={handleImportFromExcel}
+        columns={[
+          { key: 'codigo', label: t.stockExitUi.colCode },
+          { key: 'barcode', label: t.stockExitUi.colBarcode },
+          { key: 'descricao', label: t.stockExitUi.colProduct },
+          { key: 'quantidade', label: t.stockExitUi.colQtyOut },
+        ]}
+        mappingType="stock"
+      />
     </Dialog>
   );
 }

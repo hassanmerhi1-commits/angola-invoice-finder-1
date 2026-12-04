@@ -27,6 +27,7 @@ import { useBranchScope } from '@/hooks/useBranchScope';
 import { formatBranchDisplayName } from '@/lib/branchDisplay';
 import { ClientFormDialog } from '@/components/clients/ClientFormDialog';
 import { digitProductCodeForMatch } from '@/components/inventory/productLineSearch';
+import { BranchQtyPeek } from '@/components/inventory/BranchStockDetail';
 import { getCaixas } from '@/lib/accountingStorage';
 import { caixaChoiceLabel } from '@/lib/freightTreasury';
 import type { Caixa } from '@/types/accounting';
@@ -713,6 +714,12 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
           ? effectiveUnitPrice(product, priceLevel, adjustmentPct)
           : product.price || 0)
       : 0;
+    if (product && config.entityType === 'customer' && !(Number(unitPrice) > 0)) {
+      toast.error(t.documentFormUi.zeroPriceBlocked, {
+        description: `${product.name} · ${product.sku || product.id}`,
+      });
+      return;
+    }
     const newLine = calculateLineTotals({
       description: product ? product.name : '',
       productId: product?.id,
@@ -1122,6 +1129,13 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
           // whose stock lives on a catalog/other-branch row or only in the movement ledger,
           // which produced false "quantity is zero" blocks. Any real shortage is reported by
           // the backend below and surfaced via insufficientStockToCompleteSaleInvoice.
+          const zeroPriceLine = lines.find((l) => !(Number(l.unitPrice) > 0));
+          if (zeroPriceLine) {
+            toast.error(t.documentFormUi.zeroPriceLineBlocked, {
+              description: zeroPriceLine.description || zeroPriceLine.productSku || zeroPriceLine.productId,
+            });
+            return;
+          }
           const saleItems = lines.map(l => ({
             productId: l.productId || `manual-${l.description}`,
             productName: l.description,
@@ -2219,9 +2233,10 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
 
           {/* Product search results */}
           {productSearch && filteredProducts.length > 0 && (
+            <div className={cn('flex min-h-0 gap-2', isSalesWorkspace && 'shrink-0')}>
             <div className={cn(
-              'overflow-y-auto rounded-lg border bg-popover shadow-sm',
-              isSalesWorkspace ? 'max-h-24 shrink-0' : 'max-h-32',
+              'min-w-0 flex-1 overflow-y-auto rounded-lg border bg-popover shadow-sm',
+              isSalesWorkspace ? 'max-h-40' : 'max-h-32',
             )}>
               {isSalesWorkspace && (
                 <div className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_5.5rem_7rem] gap-2 border-b bg-muted/80 px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -2279,6 +2294,14 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
                   )}
                 </button>
               ))}
+            </div>
+            {isSalesWorkspace && (
+              <BranchQtyPeek
+                sku={filteredProducts[productPickerIndex]?.sku || filteredProducts[0]?.sku}
+                productId={filteredProducts[productPickerIndex]?.id || filteredProducts[0]?.id}
+                className="w-48 shrink-0 overflow-hidden rounded-lg border bg-popover"
+              />
+            )}
             </div>
           )}
 

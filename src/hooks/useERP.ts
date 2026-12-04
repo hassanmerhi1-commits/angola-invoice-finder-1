@@ -1033,6 +1033,13 @@ export function useSales(
     const pct = Number.isFinite(discountPct) ? Math.min(Math.max(discountPct, 0), 100) : 0;
     const discountFactor = 1 - pct / 100;
 
+    const zeroPrice = cartItems.find((item) => !(Number(item.product.price) > 0));
+    if (zeroPrice) {
+      throw new Error(
+        `${t.posUi.zeroPriceLineBlocked} (${zeroPrice.product.name || zeroPrice.product.sku || zeroPrice.product.id})`,
+      );
+    }
+
     const saleItems: SaleItem[] = cartItems.map(item => {
       const lineExVat = item.subtotal * discountFactor;
       return {
