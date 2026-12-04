@@ -3,12 +3,15 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
-import { reportUnitCost, useReportProducts } from '@/hooks/useReportProducts';
+import { lineUnitCost, useReportProducts } from '@/hooks/useReportProducts';
 import { Calendar, Download, Printer, FileDown } from 'lucide-react';
 import { format, startOfYear, endOfYear } from 'date-fns';
 import { exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 import { unwrapListPayload } from '@/lib/listCache';
 import { api } from '@/lib/api/client';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
+import { withSupplierReturns } from '@/lib/reports/netPurchases';
+import { getSupplierReturns } from '@/lib/supplierReturns';
 import { useTranslation } from '@/i18n';
 import { mergeNetReportSales } from '@/lib/reports/netSales';
 import { ReportToolbar } from '@/components/reports/ReportToolbar';
@@ -51,21 +54,31 @@ export default function MonthlyReport() {
   const [purchases, setPurchases] = useState<any[]>([]);
 
   const reportBranchId = selectedBranch === 'all' ? undefined : selectedBranch;
-  const { creditNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
+  const { creditNotes, debitNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const res = await api.purchaseInvoices.list(apiBranchId ? { branchId: apiBranchId } : undefined);
+      const [page, returns] = await Promise.all([
+        loadAllPages((offset, limit) =>
+          api.purchaseInvoices.list({
+            branchId: apiBranchId,
+            dateFrom,
+            dateTo,
+            limit,
+            offset,
+          }).then((res) => unwrapListPayload(res.data).items),
+        ),
+        getSupplierReturns(apiBranchId).catch(() => []),
+      ]);
       if (!cancelled) {
-        const { items } = unwrapListPayload(res.data);
-        setPurchases(items);
+        setPurchases(withSupplierReturns(page.rows, returns, { dateFrom, dateTo, branchId: apiBranchId }));
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [apiBranchId]);
+  }, [apiBranchId, dateFrom, dateTo]);
 
   const { rows, totals } = useMemo(() => {
     const inRange = (raw?: string) => {
@@ -80,7 +93,7 @@ export default function MonthlyReport() {
       dateFrom,
       dateTo,
       branchId: reportBranchId,
-    });
+    }, debitNotes);
 
     netSales.forEach((s) => {
       const month = String(s.createdAt || '').slice(0, 7);
@@ -88,7 +101,7 @@ export default function MonthlyReport() {
       const row = get(month);
       row.sales += Number(s.subtotal || 0);
       s.items.forEach((item) => {
-        row.cost += reportUnitCost(lookup(item.productId, item.sku)) * Number(item.quantity || 0);
+        row.cost += lineUnitCost(item, lookup(item.productId, item.sku)) * Number(item.quantity || 0);
       });
       map.set(month, row);
     });
@@ -119,7 +132,7 @@ export default function MonthlyReport() {
     );
 
     return { rows: list, totals: tot };
-  }, [sales, creditNotes, purchases, lookup, dateFrom, dateTo, reportBranchId]);
+  }, [sales, creditNotes, debitNotes, purchases, lookup, dateFrom, dateTo, reportBranchId]);
 
   const fmt = (n: number) =>
     new Intl.NumberFormat(locale, { minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(n || 0);

@@ -1,4 +1,4 @@
-import type { CreditNote, Sale, SaleItem } from '@/types/erp';
+import type { CreditNote, DebitNote, Sale, SaleItem } from '@/types/erp';
 
 export type ReportSalesFilter = {
   dateFrom: string;
@@ -23,6 +23,7 @@ export function creditNotesToNegativeSales(notes: CreditNote[]): Sale[] {
         sku: item.sku,
         quantity: -Math.abs(Number(item.quantity) || 0),
         unitPrice: Number(item.unitPrice) || 0,
+        unitCost: Number(item.unitCost) || 0,
         discount: 0,
         taxRate: Number(item.taxRate) || 0,
         taxAmount: -Math.abs(Number(item.taxAmount) || 0),
@@ -74,12 +75,54 @@ export function filterReportSales(
   });
 }
 
-/** Merge sales + credit-note negatives, then apply the report window filter. */
+/** Extra charges. No stock cost — the amount is pure revenue. */
+export function debitNotesToSales(notes: DebitNote[]): Sale[] {
+  return (notes || [])
+    .filter((n) => n && String(n.status || '').toLowerCase() !== 'cancelled' && String(n.status || '').toLowerCase() !== 'draft')
+    .map((n) => {
+      const items: SaleItem[] = (n.items || []).map((item) => ({
+        productId: item.sourceProductId || '',
+        productName: item.description,
+        sku: '',
+        quantity: Math.abs(Number(item.quantity) || 0),
+        unitPrice: Number(item.unitPrice) || 0,
+        unitCost: 0,
+        discount: 0,
+        taxRate: Number(item.taxRate) || 0,
+        taxAmount: Math.abs(Number(item.taxAmount) || 0),
+        subtotal: Math.abs(Number(item.subtotal) || 0),
+      }));
+      const createdAt = n.issuedAt || n.createdAt || '';
+      return {
+        id: `dn:${n.id}`,
+        invoiceNumber: n.documentNumber || n.id,
+        branchId: n.branchId,
+        cashierId: n.issuedBy || '',
+        cashierName: n.issuedBy,
+        items,
+        subtotal: Math.abs(Number(n.subtotal) || 0),
+        taxAmount: Math.abs(Number(n.taxAmount) || 0),
+        discount: 0,
+        total: Math.abs(Number(n.total) || 0),
+        paymentMethod: 'credit',
+        amountPaid: 0,
+        change: 0,
+        customerNif: n.customerNif,
+        customerName: n.customerName,
+        status: 'completed',
+        createdAt,
+      } satisfies Sale;
+    });
+}
+
+/** Merge sales, credit-note negatives, and debit notes, then apply the report window. */
 export function mergeNetReportSales(
   sales: Sale[],
   creditNotes: CreditNote[],
   filter: ReportSalesFilter,
+  debitNotes: DebitNote[] = [],
 ): Sale[] {
   const negatives = creditNotesToNegativeSales(creditNotes);
-  return filterReportSales([...(sales || []), ...negatives], filter);
+  const extras = debitNotesToSales(debitNotes);
+  return filterReportSales([...(sales || []), ...negatives, ...extras], filter);
 }

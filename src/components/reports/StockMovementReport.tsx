@@ -21,6 +21,7 @@ import { buildDataTableHtml, exportReportExcel, printReport, saveReportPdf } fro
 import { useReportBranchId } from '@/hooks/useReportProducts';
 import { normalizeProductSkuKey } from '@/lib/productDedupe';
 import { api } from '@/lib/api/client';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
 import { getStockMovements as getLocalStockMovements } from '@/lib/storage';
 import { StockMovement } from '@/types/erp';
 import { useTranslation } from '@/i18n';
@@ -52,15 +53,21 @@ export default function StockMovementReport() {
     const loadMovements = async () => {
       setMovementsLoading(true);
       try {
-        const result = await api.transactions.stockMovements({
-          warehouseId: branchFilter,
-          dateFrom: startDate,
-          dateTo: endDate,
-          limit: 5000,
-        });
+        const page = await loadAllPages((offset, limit) =>
+          api.transactions.stockMovements({
+            warehouseId: branchFilter,
+            dateFrom: startDate,
+            dateTo: endDate,
+            limit,
+            offset,
+          }).then((result) => {
+            if (!Array.isArray(result.data)) throw new Error(result.error || 'stock');
+            return result.data as Array<{ id?: string }>;
+          }),
+        );
         if (cancelled) return;
-        if (result.data) {
-          setMovements(result.data.map((m: any) => ({
+        if (page.rows) {
+          setMovements(page.rows.map((m: any) => ({
             id: m.id, productId: m.product_id, productName: m.product_name,
             sku: m.sku, branchId: m.warehouse_id, type: m.movement_type,
             quantity: Number(m.quantity), reason: m.reference_type,

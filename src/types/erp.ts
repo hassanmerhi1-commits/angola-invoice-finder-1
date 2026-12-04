@@ -138,6 +138,8 @@ export interface SaleItem {
   taxRate: number;
   taxAmount: number;
   subtotal: number;
+  /** Cost per unit saved when the sale was posted. 0 when the movement has no cost. */
+  unitCost?: number;
 }
 
 export interface User {
@@ -392,6 +394,8 @@ export interface CreditNoteItem {
   taxRate: number;
   taxAmount: number;
   subtotal: number;
+  /** Cost per unit saved when the credit note put the goods back. */
+  unitCost?: number;
 }
 
 // Debit Note - Nota de Débito

@@ -11,6 +11,7 @@ const {
 } = require('../middleware/branchScope');
 const { logFiscalEventFromReq } = require('../lib/fiscalAudit');
 const { dateRangeSql } = require('../lib/dateRangeFilter');
+const { loadMovementUnitCosts, stampMovementUnitCost } = require('../lib/saleLineCost');
 const { buildRecordBranchFilter } = require('../lib/branchIdMatch');
 const {
   processCreditNote,
@@ -48,6 +49,7 @@ function mapCreditNoteRow(row, items = []) {
       sku: i.sku,
       quantity: Number(i.quantity),
       unitPrice: Number(i.unit_price),
+      unitCost: Number(i.unit_cost) > 0 ? Number(i.unit_cost) : undefined,
       taxRate: Number(i.tax_rate),
       taxAmount: Number(i.tax_amount),
       subtotal: Number(i.subtotal),
@@ -138,7 +140,18 @@ async function loadCreditNote(id) {
   const noteRes = await db.query('SELECT * FROM credit_notes WHERE id = $1', [id]);
   if (!noteRes.rows.length) return null;
   const itemsRes = await db.query('SELECT * FROM credit_note_items WHERE credit_note_id = $1', [id]);
-  return mapCreditNoteRow(noteRes.rows[0], itemsRes.rows);
+  const items = itemsRes.rows || [];
+  try {
+    const costs = await loadMovementUnitCosts(db, {
+      referenceType: 'sale_return',
+      movementType: 'IN',
+      ids: [id],
+    });
+    stampMovementUnitCost(items, 'credit_note_id', costs);
+  } catch (costError) {
+    console.warn('[FISCAL] line cost:', costError.message);
+  }
+  return mapCreditNoteRow(noteRes.rows[0], items);
 }
 
 async function loadDebitNote(id) {
@@ -176,7 +189,7 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
       const scopedBranchId = resolveListBranchId(req, branchId);
       if (scopedBranchId === undefined) return res.json([]);
       const light = parseTruthyQuery(req.query.light);
-      const { limit, offset } = parseListPagination(req, { defaultLimit: 200, maxLimit: 1000 });
+      const { limit, offset } = parseListPagination(req, { defaultLimit: 200, maxLimit: 10000 });
       let query = 'SELECT * FROM credit_notes WHERE 1=1';
       const params = [];
       if (scopedBranchId) {
@@ -188,7 +201,7 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
           params.push(...branchFilter.params);
         }
       }
-      query += dateRangeSql(db, 'created_at', params, dateFrom, dateTo);
+      query += dateRangeSql(db, 'COALESCE(issued_at, created_at)', params, dateFrom, dateTo);
       query += ` ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
       params.push(limit, offset);
       const result = await db.query(query, params);
@@ -210,6 +223,16 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
         const key = String(item.credit_note_id);
         if (!byNote.has(key)) byNote.set(key, []);
         byNote.get(key).push(item);
+      }
+      try {
+        const costs = await loadMovementUnitCosts(db, {
+          referenceType: 'sale_return',
+          movementType: 'IN',
+          ids,
+        });
+        for (const item of itemsRes.rows || []) stampMovementUnitCost([item], 'credit_note_id', costs);
+      } catch (costError) {
+        console.warn('[FISCAL] line cost:', costError.message);
       }
       res.json(rows.map((row) => mapCreditNoteRow(row, byNote.get(String(row.id)) || [])));
     } catch (err) {
@@ -312,7 +335,12 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
       const scopedBranchId = resolveListBranchId(req, branchId);
       if (scopedBranchId === undefined) return res.json([]);
       const light = parseTruthyQuery(req.query.light);
-      const { limit, offset } = parseListPagination(req, { defaultLimit: 200, maxLimit: 1000 });
+      const from = String(dateFrom || '').trim().slice(0, 10);
+      const to = String(dateTo || '').trim().slice(0, 10);
+      const { limit, offset } = parseListPagination(req, {
+        defaultLimit: 200,
+        maxLimit: from && to ? 10000 : 2000,
+      });
       let query = 'SELECT * FROM debit_notes WHERE 1=1';
       const params = [];
       if (scopedBranchId) {
@@ -324,7 +352,7 @@ module.exports = function fiscalDocumentsRouter(broadcastTable) {
           params.push(...branchFilter.params);
         }
       }
-      query += dateRangeSql(db, 'created_at', params, dateFrom, dateTo);
+      query += dateRangeSql(db, 'COALESCE(issued_at, created_at)', params, dateFrom, dateTo);
       query += ` ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
       params.push(limit, offset);
       const result = await db.query(query, params);

@@ -1,5 +1,5 @@
 import { useSales } from '@/hooks/useERP';
-import { REPORT_SALES_LIMIT, useReportsPeriodOptional } from '@/contexts/ReportsPeriodContext';
+import { useReportsPeriodOptional } from '@/contexts/ReportsPeriodContext';
 
 /** Period-scoped sales for report screens. Falls back to this month if used outside Reports. */
 export function useReportSales() {
@@ -11,21 +11,21 @@ export function useReportSales() {
   const dateFrom = period?.dateFrom || `${y}-${m}-01`;
   const dateTo = period?.dateTo || `${y}-${m}-${lastDay}`;
   const branchId = period?.apiBranchId;
-  const { sales, refreshSales, isLoading, loadError } = useSales(branchId, {
+  const { sales, refreshSales, isLoading, loadError, truncated } = useSales(branchId, {
     light: false,
     dateFrom,
     dateTo,
-    limit: REPORT_SALES_LIMIT,
+    complete: true,
   });
 
   // "Compare with previous period" needs its own range — the current list never contains it.
   const previous = period?.comparePrevious ? period.previousPeriod : null;
-  const { sales: previousSales } = useSales(branchId, {
+  const { sales: previousSales, truncated: previousTruncated } = useSales(branchId, {
     deferInitialLoad: !previous,
     light: false,
     dateFrom: previous?.dateFrom ?? dateFrom,
     dateTo: previous?.dateTo ?? dateTo,
-    limit: REPORT_SALES_LIMIT,
+    complete: true,
   });
 
   return {
@@ -34,10 +34,9 @@ export function useReportSales() {
     refreshSales,
     isLoading,
     loadError,
-    truncated: sales.length >= REPORT_SALES_LIMIT,
+    truncated: truncated || (previous ? previousTruncated : false),
     dateFrom,
     dateTo,
     branchId,
-    limit: REPORT_SALES_LIMIT,
   };
 }

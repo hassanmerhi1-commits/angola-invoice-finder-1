@@ -7,6 +7,7 @@ const { enqueueSaleCreated } = require('../sync/outbox');
 const { signSaleInvoice } = require('../agt/signSale');
 const { logFiscalEventFromReq } = require('../lib/fiscalAudit');
 const { dateRangeSql } = require('../lib/dateRangeFilter');
+const { loadMovementUnitCosts, stampMovementUnitCost, fillMissingHistoricalCosts } = require('../lib/saleLineCost');
 const { requireAuth } = require('../middleware/requireAuth');
 const { requirePermission } = require('../middleware/requirePermission');
 const {
@@ -222,6 +223,17 @@ module.exports = function(broadcastTable) {
         }
         for (const sale of sales) {
           sale.items = bySale.get(String(sale.id)) || [];
+        }
+        try {
+          const costs = await loadMovementUnitCosts(db, {
+            referenceType: 'sale',
+            movementType: 'OUT',
+            ids,
+          });
+          for (const sale of sales) stampMovementUnitCost(sale.items, 'sale_id', costs);
+          await fillMissingHistoricalCosts(db, sales);
+        } catch (costError) {
+          console.warn('[SALES] line cost:', costError.message);
         }
       } else {
         // Light list: skip sale_items entirely (COUNT over hundreds of ids was slowing Invoices).

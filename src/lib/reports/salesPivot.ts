@@ -65,7 +65,9 @@ export function buildSalesPivot(
       const qty = Number(item.quantity || 0);
       const base = Number(item.subtotal || 0);
       const vat = Number(item.taxAmount || 0);
-      const cost = (meta?.cost ?? 0) * qty;
+      const stored = Number(item.unitCost);
+      const unit = Number.isFinite(stored) && stored > 0 ? stored : (meta?.cost ?? 0);
+      const cost = unit * qty;
 
       let key: string;
       let label: string;

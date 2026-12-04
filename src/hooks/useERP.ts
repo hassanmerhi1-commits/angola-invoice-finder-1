@@ -765,6 +765,7 @@ export function mapSaleRow(s: any): Sale {
     sku: i.sku || '',
     quantity: Number(i.quantity) || 0,
     unitPrice: Number(i.unitPrice ?? i.unit_price) || 0,
+    unitCost: Number(i.unitCost ?? i.unit_cost) || 0,
     discount: Number(i.discount) || 0,
     taxRate: Number(i.taxRate ?? i.tax_rate) || 0,
     taxAmount: Number(i.taxAmount ?? i.tax_amount) || 0,
@@ -846,8 +847,45 @@ function mergeSalesPreferIncoming(
   );
 }
 
+type SalesListResult = { data?: any; error?: string; truncated?: boolean };
+
 /** Same list (branch/period/limit/light) requested by several mounted hooks → one request. */
-const salesListInflight = new Map<string, ReturnType<typeof api.sales.list>>();
+const salesListInflight = new Map<string, Promise<SalesListResult>>();
+const salesTruncatedByKey = new Map<string, boolean>();
+const SALES_PAGE_SIZE = 5000;
+const SALES_PAGE_CAP = 80;
+
+async function loadCompleteSales(
+  branchId: string | undefined,
+  opts: { light: boolean; dateFrom?: string; dateTo?: string },
+): Promise<SalesListResult> {
+  const seen = new Set<string>();
+  const all: any[] = [];
+  for (let page = 0; page < SALES_PAGE_CAP; page++) {
+    const result = await api.sales.list(branchId, {
+      limit: SALES_PAGE_SIZE,
+      offset: page * SALES_PAGE_SIZE,
+      light: opts.light,
+      dateFrom: opts.dateFrom,
+      dateTo: opts.dateTo,
+    });
+    if (result.data === undefined) {
+      if (all.length) return { data: all, truncated: true };
+      return { error: result.error, truncated: false };
+    }
+    const rows = Array.isArray(result.data) ? result.data : [];
+    let fresh = 0;
+    for (const row of rows) {
+      const id = String(row?.id || '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      all.push(row);
+      fresh++;
+    }
+    if (rows.length < SALES_PAGE_SIZE || fresh === 0) return { data: all, truncated: false };
+  }
+  return { data: all, truncated: true };
+}
 
 export type UseSalesOptions = {
   deferInitialLoad?: boolean;
@@ -856,6 +894,8 @@ export type UseSalesOptions = {
   dateFrom?: string;
   dateTo?: string;
   limit?: number;
+  /** Reports: keep reading pages until the period is complete. */
+  complete?: boolean;
 };
 
 export function useSales(
@@ -872,10 +912,12 @@ export function useSales(
   const dateFrom = opts.dateFrom;
   const dateTo = opts.dateTo;
   const limit = opts.limit ?? 200;
-  const salesCacheKey = `sales:${branchId ?? 'all'}:${light ? 'light' : 'full'}:${dateFrom || ''}:${dateTo || ''}:${limit}`;
+  const complete = !!opts.complete;
+  const salesCacheKey = `sales:${branchId ?? 'all'}:${light ? 'light' : 'full'}:${dateFrom || ''}:${dateTo || ''}:${complete ? 'all' : limit}`;
   const [sales, setSales] = useState<Sale[]>(() => getCachedList<Sale[]>(salesCacheKey) ?? []);
   const [isLoading, setIsLoading] = useState(() => !(getCachedList<Sale[]>(salesCacheKey)?.length));
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(() => salesTruncatedByKey.get(salesCacheKey) === true);
   const salesRef = useRef(sales);
   salesRef.current = sales;
   /** Deferred lists (closed dialogs, POS before first open) ignore sale events until used. */
@@ -887,6 +929,7 @@ export function useSales(
       const cached = getCachedList<Sale[]>(salesCacheKey);
       if (cached?.length) {
         setSales(cached);
+        setTruncated(salesTruncatedByKey.get(salesCacheKey) === true);
         setLoadError(null);
         setIsLoading(false);
         return;
@@ -898,12 +941,14 @@ export function useSales(
     try {
       let request = salesListInflight.get(salesCacheKey);
       if (!request) {
-        request = api.sales.list(branchId, {
-          limit,
-          light,
-          dateFrom,
-          dateTo,
-        }).finally(() => {
+        request = (complete
+          ? loadCompleteSales(branchId, { light, dateFrom, dateTo })
+          : api.sales.list(branchId, { limit, light, dateFrom, dateTo }).then((result) => ({
+              data: result.data,
+              error: result.error,
+              truncated: false,
+            }))
+        ).finally(() => {
           if (salesListInflight.get(salesCacheKey) === request) salesListInflight.delete(salesCacheKey);
         });
         salesListInflight.set(salesCacheKey, request);
@@ -912,6 +957,8 @@ export function useSales(
       if (result.data !== undefined) {
         data = Array.isArray(result.data) ? result.data : (result.data as any)?.items ?? [];
         reachedServer = true;
+        salesTruncatedByKey.set(salesCacheKey, !!result.truncated);
+        setTruncated(!!result.truncated);
         setLoadError(null);
       } else if (isDemoMode()) {
         data = await storage.getSales(branchId);
@@ -944,14 +991,14 @@ export function useSales(
     salesRef.current = next;
     setSales(next);
     setCachedList(salesCacheKey, next);
-  }, [branchId, salesCacheKey, light, dateFrom, dateTo, limit]);
+  }, [branchId, salesCacheKey, light, dateFrom, dateTo, limit, complete]);
 
   useEffect(() => {
     // Every till's sale reaches every open client. Report-sized lists (thousands of sales with
     // items) reload at most every 15s; small lists stay near-instant.
     const throttled = createThrottledRefresh(() => {
       void refreshSales({ force: true });
-    }, !light || limit > 1000 ? 15_000 : 2_000);
+    }, !light || limit > 1000 || complete ? 15_000 : 2_000);
     const onSalesChanged = () => {
       markCachedListStale(salesCacheKey);
       if (loadedOnceRef.current) throttled.trigger();
@@ -961,7 +1008,7 @@ export function useSales(
       window.removeEventListener(storage.SALES_CHANGED_EVENT, onSalesChanged);
       throttled.cancel();
     };
-  }, [refreshSales, salesCacheKey, light, limit]);
+  }, [refreshSales, salesCacheKey, light, limit, complete]);
 
   useEffect(() => {
     if (deferInitialLoad) return;
@@ -1110,7 +1157,7 @@ export function useSales(
     return sale;
   }, [refreshSales, t]);
 
-  return { sales, completeSale, refreshSales, isLoading, loadError };
+  return { sales, completeSale, refreshSales, isLoading, loadError, truncated };
 }
 
 // ============================================

@@ -1935,6 +1935,7 @@ export const api = {
       offset?: number;
       dateFrom?: string;
       dateTo?: string;
+      lines?: boolean;
     }) => {
       const sp = new URLSearchParams();
       if (params?.branchId) sp.append('branchId', params.branchId);
@@ -1943,6 +1944,7 @@ export const api = {
       if (params?.offset != null) sp.append('offset', String(params.offset));
       if (params?.dateFrom) sp.append('dateFrom', params.dateFrom);
       if (params?.dateTo) sp.append('dateTo', params.dateTo);
+      if (params?.lines) sp.append('lines', '1');
       const qs = sp.toString();
       return apiFetch<{ items: any[]; limit: number; offset: number; hasMore: boolean } | any[]>(
         `/purchase-invoices${qs ? `?${qs}` : ''}`,
@@ -2352,12 +2354,13 @@ export const api = {
 
   // Payments & Open Items
   payments: {
-    list: (params?: { entityType?: string; entityId?: string; branchId?: string; limit?: number; dateFrom?: string; dateTo?: string }) => {
+    list: (params?: { entityType?: string; entityId?: string; branchId?: string; limit?: number; offset?: number; dateFrom?: string; dateTo?: string }) => {
       const sp = new URLSearchParams();
       if (params?.entityType) sp.append('entityType', params.entityType);
       if (params?.entityId) sp.append('entityId', params.entityId);
       if (params?.branchId) sp.append('branchId', params.branchId);
       if (params?.limit != null) sp.append('limit', String(params.limit));
+      if (params?.offset != null) sp.append('offset', String(params.offset));
       if (params?.dateFrom) sp.append('dateFrom', params.dateFrom);
       if (params?.dateTo) sp.append('dateTo', params.dateTo);
       const query = sp.toString();
@@ -3292,6 +3295,37 @@ export const api = {
         byDay: Array<{ date: string; revenue: number; transactions: number }>;
       }>(`/analytics/sales-summary?${sp.toString()}`);
     },
+    home: (params: { dateFrom: string; dateTo: string; branchId?: string }) => {
+      const sp = new URLSearchParams();
+      sp.set('dateFrom', params.dateFrom);
+      sp.set('dateTo', params.dateTo);
+      if (params.branchId) sp.set('branchId', params.branchId);
+      return apiFetch<{
+        salesTotal: number;
+        salesCount: number;
+        receivable: number;
+        receivableCount: number;
+        payable: number;
+        payableCount: number;
+        stockValue: number;
+        stockCount: number;
+        vatNet: number;
+      }>(`/analytics/home?${sp.toString()}`);
+    },
+    monthControl: (params: { dateFrom: string; dateTo: string; branchId?: string }) => {
+      const sp = new URLSearchParams();
+      sp.set('dateFrom', params.dateFrom);
+      sp.set('dateTo', params.dateTo);
+      if (params.branchId) sp.set('branchId', params.branchId);
+      return apiFetch<{
+        dateFrom: string;
+        dateTo: string;
+        lines: Array<{ key: string; side: 'in' | 'out'; amount: number; city?: string }>;
+        totalIn: number;
+        totalOut: number;
+        balance: number;
+      }>(`/analytics/month-control?${sp.toString()}`);
+    },
   },
 
   // Exchange Rates
@@ -3829,6 +3863,7 @@ export const api = {
       warehouseId?: string;
       referenceType?: string;
       limit?: number;
+      offset?: number;
       dateFrom?: string;
       dateTo?: string;
       adjustmentsOnly?: boolean;
@@ -3839,6 +3874,7 @@ export const api = {
       if (params?.warehouseId) sp.append('warehouseId', params.warehouseId);
       if (params?.referenceType) sp.append('referenceType', params.referenceType);
       if (params?.limit) sp.append('limit', params.limit.toString());
+      if (params?.offset) sp.append('offset', params.offset.toString());
       if (params?.dateFrom) sp.append('dateFrom', params.dateFrom);
       if (params?.dateTo) sp.append('dateTo', params.dateTo);
       if (params?.adjustmentsOnly) sp.append('adjustmentsOnly', '1');

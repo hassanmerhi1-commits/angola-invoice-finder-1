@@ -225,8 +225,9 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
         return res.json({ items: [], limit: 0, offset: 0, hasMore: false });
       }
       const branchId = scopedBranchId || '';
-      const { limit, offset } = parseListPagination(req, { defaultLimit: 100, maxLimit: 500 });
+      const { limit, offset } = parseListPagination(req, { defaultLimit: 100, maxLimit: 5000 });
       // List payload omits heavy JSON blobs so LAN clients do not time out / hang.
+      const includeLines = ['1', 'true', 'yes'].includes(String(req.query.lines || '').trim().toLowerCase());
       let query = `SELECT id, invoice_number, supplier_account_code, supplier_name, supplier_id,
         supplier_nif, supplier_phone, supplier_balance, ref, supplier_invoice_no,
         contact, department, ref2, date, payment_date, project, currency,
@@ -235,7 +236,7 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
         tax_rate_2, order_no, surcharge_percent, change_price, is_pending, extra_note,
         freight_cost, freight_other_costs, freight_source_account, freight_source_name,
         freight_payment_source, freight_caixa_id, freight_bank_account_id,
-        NULL AS lines_json, NULL AS journal_lines_json,
+        ${includeLines ? 'lines_json' : 'NULL AS lines_json'}, NULL AS journal_lines_json,
         subtotal, iva_total, total, status,
         purchase_returns_status, purchase_returns_closed_at,
         branch_id, branch_name, created_by, created_by_name, created_at, updated_at

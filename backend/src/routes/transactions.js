@@ -96,6 +96,7 @@ async function selectLatestStockMovements(db, {
   dateTo,
   adjustmentsOnly,
   limit,
+  offset,
 }) {
   const lim = Math.min(Math.max(parseInt(String(limit || ''), 10) || 200, 1), 5000);
   const uuidIds = (ids || []).map((id) => String(id || '').trim()).filter((id) => UUID_RE.test(id));
@@ -200,8 +201,9 @@ async function selectLatestStockMovements(db, {
         )
       )`;
   }
-  query += ` ORDER BY sm.created_at DESC LIMIT $${idx++}`;
-  params.push(lim);
+  const off = Math.max(parseInt(String(offset || ''), 10) || 0, 0);
+  query += ` ORDER BY sm.created_at DESC LIMIT $${idx++} OFFSET $${idx++}`;
+  params.push(lim, off);
   const result = await db.query(query, params);
   return result.rows || [];
 }
@@ -296,6 +298,7 @@ module.exports = function(broadcastTable) {
         dateTo,
         adjustmentsOnly: onlyAdj === '1' || onlyAdj === 'true' || onlyAdj === 'yes',
         limit,
+        offset: req.query.offset,
       });
       if (rows.length === 0) {
         return res.json([]);

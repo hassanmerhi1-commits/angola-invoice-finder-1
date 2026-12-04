@@ -55,6 +55,7 @@ import { voidStockAdjustmentDocument } from '@/lib/stockAdjustmentActions';
 import { useBranchScope } from '@/hooks/useBranchScope';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
 import { isDemoMode } from '@/lib/api/config';
 import { useReportsPeriodOptional } from '@/contexts/ReportsPeriodContext';
 import { ReportStockStatus } from '@/components/reports/ReportStockStatus';
@@ -126,21 +127,21 @@ export default function StockAdjustmentHistoryReport() {
   const loadMovements = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api.transactions.stockMovements({
-        warehouseId: branchFilter || apiBranchId || undefined,
-        dateFrom: startDate || undefined,
-        dateTo: endDate || undefined,
-        adjustmentsOnly: true,
-        limit: 2000,
-      });
-      if (result.data && Array.isArray(result.data)) {
-        setMovements(result.data.map((row) => mapMovementRow(row as Record<string, unknown>)));
-        setLoadError(null);
-        return;
-      }
-      if (!isDemoMode()) setLoadError(result.error || t.common.loadFailed);
-      const local = await getLocalStockMovements(branchFilter || apiBranchId);
-      setMovements(local);
+      const page = await loadAllPages((offset, limit) =>
+        api.transactions.stockMovements({
+          warehouseId: branchFilter || apiBranchId || undefined,
+          dateFrom: startDate || undefined,
+          dateTo: endDate || undefined,
+          adjustmentsOnly: true,
+          limit,
+          offset,
+        }).then((result) => {
+          if (!Array.isArray(result.data)) throw new Error(result.error || t.common.loadFailed);
+          return result.data as Array<{ id?: string }>;
+        }),
+      );
+      setMovements(page.rows.map((row) => mapMovementRow(row as Record<string, unknown>)));
+      setLoadError(null);
     } catch (e) {
       if (!isDemoMode()) setLoadError(e instanceof Error ? e.message : String(e));
       try {

@@ -8,6 +8,9 @@ import { ShoppingCart, Loader2, Truck, Package, Tags, Calendar } from 'lucide-re
 import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { api } from '@/lib/api/client';
 import { unwrapListPayload } from '@/lib/listCache';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
+import { withSupplierReturns } from '@/lib/reports/netPurchases';
+import { getSupplierReturns } from '@/lib/supplierReturns';
 import { useTranslation } from '@/i18n';
 import { buildPurchasesPivot, type PurchasesPivotContext } from '@/lib/reports/purchasesPivot';
 import PurchasesPivotView from '@/components/reports/PurchasesPivotView';
@@ -37,17 +40,33 @@ export default function PurchasesAnalysisReport({
     let cancelled = false;
     (async () => {
       setLoading(true);
-      const res = await api.purchaseInvoices.list(apiBranchId ? { branchId: apiBranchId } : undefined);
-      if (!cancelled) {
-        const { items } = unwrapListPayload(res.data);
-        setPurchases(items);
-        setLoading(false);
+      try {
+        const [page, returns] = await Promise.all([
+          loadAllPages((offset, limit) =>
+            api.purchaseInvoices.list({
+              branchId: apiBranchId,
+              dateFrom,
+              dateTo,
+              limit,
+              offset,
+              lines: true,
+            }).then((res) => unwrapListPayload(res.data).items),
+          ),
+          getSupplierReturns(apiBranchId).catch(() => []),
+        ]);
+        if (!cancelled) {
+          setPurchases(withSupplierReturns(page.rows, returns, { dateFrom, dateTo, branchId: apiBranchId }));
+        }
+      } catch {
+        if (!cancelled) setPurchases([]);
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [apiBranchId]);
+  }, [apiBranchId, dateFrom, dateTo]);
 
   const filtered = useMemo(() => {
     const inRange = (raw?: string) => {
@@ -63,7 +82,7 @@ export default function PurchasesAnalysisReport({
         base: acc.base + Number(p.subtotal || 0),
         iva: acc.iva + Number(p.ivaTotal || 0),
         total: acc.total + Number(p.total || 0),
-        count: acc.count + 1,
+        count: acc.count + (String(p.id || '').startsWith('sr:') ? 0 : 1),
       }),
       { base: 0, iva: 0, total: 0, count: 0 },
     );
@@ -83,10 +102,14 @@ export default function PurchasesAnalysisReport({
     [categoryOf, t.common.unknown, t.salesAnalysisUi.noCategory],
   );
 
-  const supplierPivot = useMemo(() => buildPurchasesPivot(filtered, 'supplier', pivotCtx), [filtered, pivotCtx]);
-  const productPivot = useMemo(() => buildPurchasesPivot(filtered, 'product', pivotCtx), [filtered, pivotCtx]);
-  const categoryPivot = useMemo(() => buildPurchasesPivot(filtered, 'category', pivotCtx), [filtered, pivotCtx]);
-  const monthPivot = useMemo(() => buildPurchasesPivot(filtered, 'month', pivotCtx), [filtered, pivotCtx]);
+  const pivotSource = useMemo(
+    () => filtered.map((p) => (String(p.id || '').startsWith('sr:') ? { ...p, id: '' } : p)),
+    [filtered],
+  );
+  const supplierPivot = useMemo(() => buildPurchasesPivot(pivotSource, 'supplier', pivotCtx), [pivotSource, pivotCtx]);
+  const productPivot = useMemo(() => buildPurchasesPivot(pivotSource, 'product', pivotCtx), [pivotSource, pivotCtx]);
+  const categoryPivot = useMemo(() => buildPurchasesPivot(pivotSource, 'category', pivotCtx), [pivotSource, pivotCtx]);
+  const monthPivot = useMemo(() => buildPurchasesPivot(pivotSource, 'month', pivotCtx), [pivotSource, pivotCtx]);
 
   const formatCurrency = (value: number) =>
     new Intl.NumberFormat(locale, { style: 'currency', currency: 'AOA', minimumFractionDigits: 0 }).format(value);

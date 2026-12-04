@@ -31,7 +31,7 @@ export default function StatisticsReports({
   const setTab = onViewChange ?? setInternalTab;
 
   const reportBranchId = selectedBranch === 'all' ? undefined : selectedBranch;
-  const { creditNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
+  const { creditNotes, debitNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
 
   const filteredSales = useMemo(
     () =>
@@ -39,8 +39,8 @@ export default function StatisticsReports({
         dateFrom,
         dateTo,
         branchId: reportBranchId,
-      }),
-    [sales, creditNotes, dateFrom, dateTo, reportBranchId],
+      }, debitNotes),
+    [sales, creditNotes, debitNotes, dateFrom, dateTo, reportBranchId],
   );
 
   const customerPivot = useMemo(() => buildSalesPivot(filteredSales, 'customer', pivotCtx), [filteredSales, pivotCtx]);

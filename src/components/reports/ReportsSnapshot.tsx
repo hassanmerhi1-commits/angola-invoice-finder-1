@@ -1,15 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { TrendingUp, Clock, Truck, Package, DollarSign, Receipt, Loader2, Archive } from 'lucide-react';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { TrendingUp, Clock, Truck, Package, DollarSign, Receipt, Loader2, Archive, ClipboardList } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
-import { reportUnitCost, useReportProducts } from '@/hooks/useReportProducts';
-import { useReportSales } from '@/hooks/useReportSales';
-import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
-import { mergeNetReportSales } from '@/lib/reports/netSales';
 import { useReportsPeriod } from '@/contexts/ReportsPeriodContext';
 import { ReportsPeriodBar } from '@/components/reports/ReportsPeriodBar';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
+import { ReportPicker, type ReportOption } from '@/components/reports/ReportPicker';
 import { type NexorTone } from '@/lib/nexorToneStyles';
 import { useThemePreset } from '@/themes/colorTheme';
 import { cn } from '@/lib/utils';
@@ -21,32 +18,36 @@ const AccountsPayableReport = lazy(() => import('@/components/reports/AccountsPa
 const InventoryReports = lazy(() => import('@/components/reports/InventoryReports'));
 const VatSummaryReport = lazy(() => import('@/components/reports/VatSummaryReport'));
 const IncomeStatementReport = lazy(() => import('@/components/reports/IncomeStatementReport'));
+const MonthControlReport = lazy(() => import('@/components/reports/MonthControlReport'));
 
 export type SnapshotDoor = 'vendas' | 'receber' | 'pagar' | 'stock' | 'fecho' | 'iva' | 'books' | null;
 
-type OpenRow = { id: string; name: string; total: number };
+type HomeCards = {
+  salesTotal: number;
+  salesCount: number;
+  receivable: number;
+  receivableCount: number;
+  payable: number;
+  payableCount: number;
+  stockValue: number;
+  stockCount: number;
+  vatNet: number;
+};
+
+const EMPTY_HOME: HomeCards = {
+  salesTotal: 0,
+  salesCount: 0,
+  receivable: 0,
+  receivableCount: 0,
+  payable: 0,
+  payableCount: 0,
+  stockValue: 0,
+  stockCount: 0,
+  vatNet: 0,
+};
 
 function kz(value: number, locale: string) {
   return new Intl.NumberFormat(locale, { style: 'currency', currency: 'AOA', minimumFractionDigits: 0 }).format(value);
-}
-
-function groupOpen(rows: Record<string, unknown>[], asOf: string, nameKeys: string[]): OpenRow[] {
-  const by = new Map<string, OpenRow>();
-  for (const row of rows) {
-    const id = String(row.entity_id || row.client_id || row.supplier_id || '');
-    const amount = Number(row.remaining_amount || 0);
-    if (!id || amount <= 0.001) continue;
-    const docDate = String(row.document_date || '').slice(0, 10);
-    if (docDate && docDate > asOf) continue;
-    const name = String(nameKeys.map((k) => row[k]).find(Boolean) || id);
-    const prev = by.get(id);
-    if (prev) {
-      prev.total += amount;
-    } else {
-      by.set(id, { id, name, total: amount });
-    }
-  }
-  return [...by.values()].sort((a, b) => b.total - a.total);
 }
 
 function ReportFallback() {
@@ -72,82 +73,41 @@ export function ReportsSnapshot({
   const statCardTone = useThemePreset().statCardTone;
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
   const { apiBranchId, dateFrom, dateTo } = useReportsPeriod();
-  const { sales, isLoading: salesLoading, loadError: salesError } = useReportSales();
-  const { creditNotes } = useReportCreditNotes(apiBranchId, { dateFrom, dateTo });
-  const { products, loading: stockLoading, error: stockError } = useReportProducts(apiBranchId);
-  const [arRows, setArRows] = useState<Record<string, unknown>[]>([]);
-  const [apRows, setApRows] = useState<Record<string, unknown>[]>([]);
-  const [iva, setIva] = useState({ output: 0, input: 0, net: 0 });
+  const [home, setHome] = useState<HomeCards>(EMPTY_HOME);
   const [cardsLoading, setCardsLoading] = useState(true);
-  const [failed, setFailed] = useState({ ar: false, ap: false, iva: false });
-
-  const year = Number(dateTo.slice(0, 4)) || new Date().getFullYear();
-  const month = Number(dateTo.slice(5, 7)) || new Date().getMonth() + 1;
+  const [cardsFailed, setCardsFailed] = useState(false);
+  const [fechoView, setFechoView] = useState('map');
 
   useEffect(() => {
     let cancelled = false;
     setCardsLoading(true);
-    const settle = <T,>(p: Promise<{ data?: T; error?: string }>) =>
-      p.catch((e: unknown) => ({ data: undefined, error: e instanceof Error ? e.message : String(e) }));
     (async () => {
-      const [ar, ap, vat] = await Promise.all([
-        settle(api.payments.receivablesAging(apiBranchId)),
-        settle(api.payments.payablesAging(apiBranchId)),
-        settle(api.tax.ivaReport(year, month)),
-      ]);
+      const res = await api.analytics.home({ dateFrom, dateTo, branchId: apiBranchId });
       if (cancelled) return;
-      setArRows(Array.isArray(ar.data) ? ar.data : []);
-      setApRows(Array.isArray(ap.data) ? ap.data : []);
-      const vatData = vat.data as { outputTax?: number; inputTax?: number; ivaPayable?: number } | undefined;
-      const output = Number(vatData?.outputTax || 0);
-      const input = Number(vatData?.inputTax || 0);
-      setIva({ output, input, net: Number(vatData?.ivaPayable ?? output - input) });
-      setFailed({
-        ar: !Array.isArray(ar.data),
-        ap: !Array.isArray(ap.data),
-        iva: !vatData,
-      });
+      if (res.data) {
+        setHome(res.data);
+        setCardsFailed(false);
+      } else {
+        setCardsFailed(true);
+      }
       setCardsLoading(false);
     })();
     return () => {
       cancelled = true;
     };
-  }, [apiBranchId, year, month]);
+  }, [apiBranchId, dateFrom, dateTo]);
 
-  // Same netting as the Sales report (credit notes subtract), so the card and the report agree.
-  const netSales = useMemo(
-    () => mergeNetReportSales(sales, creditNotes, { dateFrom, dateTo, branchId: apiBranchId }),
-    [sales, creditNotes, dateFrom, dateTo, apiBranchId],
-  );
-  const liveSales = useMemo(() => netSales.filter((s) => !s.id.startsWith('cn:')), [netSales]);
-  const salesTotal = netSales.reduce((sum, s) => sum + (Number(s.total) || 0), 0);
-  const cardHint = (loading: boolean, error: boolean, ready: string) =>
-    error ? t.reportsCenterUi.snapshotLoadFailed : loading ? t.common.loading : ready;
-  const receivables = useMemo(() => groupOpen(arRows, dateTo, ['client_name', 'entity_name']), [arRows, dateTo]);
-  const payables = useMemo(() => groupOpen(apRows, dateTo, ['supplier_name', 'entity_name']), [apRows, dateTo]);
-  const arTotal = receivables.reduce((sum, r) => sum + r.total, 0);
-  const apTotal = payables.reduce((sum, r) => sum + r.total, 0);
-
-  const stockRows = useMemo(() => {
-    return products
-      .map((p) => {
-        const qty = Number(p.stock) || 0;
-        return { id: p.id, name: p.name, qty, value: qty * reportUnitCost(p) };
-      })
-      .filter((p) => p.qty > 0)
-      .sort((a, b) => b.value - a.value);
-  }, [products]);
-  const stockTotal = stockRows.reduce((sum, r) => sum + r.value, 0);
+  const cardHint = (ready: string) =>
+    cardsFailed ? t.reportsCenterUi.snapshotLoadFailed : cardsLoading ? t.common.loading : ready;
+  const salesTotal = home.salesTotal;
+  const arTotal = home.receivable;
+  const apTotal = home.payable;
 
   const cards = [
     {
       id: 'vendas' as const,
       title: t.reportsCenterUi.doorVendas,
-      hint: cardHint(
-        salesLoading && sales.length === 0,
-        !!salesError && sales.length === 0,
-        t.reportsCenterUi.snapshotSalesCount.replace('{count}', String(liveSales.length)),
-      ),
+      hint: cardHint(t.reportsCenterUi.snapshotSalesCount.replace('{count}', String(home.salesCount))),
       amount: salesTotal,
       tone: 'sky' as NexorTone,
       icon: TrendingUp,
@@ -155,7 +115,7 @@ export function ReportsSnapshot({
     {
       id: 'receber' as const,
       title: t.reportsCenterUi.doorReceivable,
-      hint: cardHint(cardsLoading, failed.ar, t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(receivables.length))),
+      hint: cardHint(t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.receivableCount))),
       amount: arTotal,
       tone: 'amber' as NexorTone,
       icon: Clock,
@@ -163,7 +123,7 @@ export function ReportsSnapshot({
     {
       id: 'pagar' as const,
       title: t.reportsCenterUi.doorPayable,
-      hint: cardHint(cardsLoading, failed.ap, t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(payables.length))),
+      hint: cardHint(t.reportsCenterUi.snapshotPeopleCount.replace('{count}', String(home.payableCount))),
       amount: apTotal,
       tone: 'rose' as NexorTone,
       icon: Truck,
@@ -171,12 +131,8 @@ export function ReportsSnapshot({
     {
       id: 'stock' as const,
       title: t.reportsCenterUi.doorStock,
-      hint: cardHint(
-        stockLoading && stockRows.length === 0,
-        !!stockError && stockRows.length === 0,
-        t.reportsCenterUi.snapshotProductsCount.replace('{count}', String(stockRows.length)),
-      ),
-      amount: stockTotal,
+      hint: cardHint(t.reportsCenterUi.snapshotProductsCount.replace('{count}', String(home.stockCount))),
+      amount: home.stockValue,
       tone: 'emerald' as NexorTone,
       icon: Package,
     },
@@ -191,14 +147,29 @@ export function ReportsSnapshot({
     {
       id: 'iva' as const,
       title: t.reportsCenterUi.doorVat,
-      hint: cardHint(cardsLoading, failed.iva, t.reportsCenterUi.snapshotVatPay),
-      amount: iva.net,
+      hint: cardHint(t.reportsCenterUi.snapshotVatPay),
+      amount: home.vatNet,
       tone: 'slate' as NexorTone,
       icon: Receipt,
     },
   ];
 
-  const selected = door === 'books' ? null : door ?? 'vendas';
+  const selected = door;
+
+  const directory: { id: SnapshotDoor; title: string; hint: string }[] = [
+    { id: 'vendas', title: t.reportsCenterUi.doorVendas, hint: t.reportsCenterUi.listVendas },
+    { id: 'receber', title: t.reportsCenterUi.doorReceivable, hint: t.reportsCenterUi.listReceivable },
+    { id: 'pagar', title: t.reportsCenterUi.doorPayable, hint: t.reportsCenterUi.listPayable },
+    { id: 'stock', title: t.reportsCenterUi.doorStock, hint: t.reportsCenterUi.listStock },
+    { id: 'fecho', title: t.reportsCenterUi.doorMonthEnd, hint: t.reportsCenterUi.listMonthEnd },
+    { id: 'iva', title: t.reportsCenterUi.doorVat, hint: t.reportsCenterUi.listVat },
+    { id: 'books', title: t.reportsCenterUi.accountantLink, hint: t.reportsCenterUi.listBooks },
+  ];
+
+  const fechoOptions: ReportOption[] = [
+    { value: 'map', label: t.monthMapUi.title, icon: ClipboardList },
+    { value: 'income', label: t.reportsCenterUi.tabIncomeStatement, icon: DollarSign },
+  ];
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-auto">
@@ -233,13 +204,30 @@ export function ReportsSnapshot({
             );
           })}
         </div>
-        <button
-          type="button"
-          className="text-xs text-muted-foreground hover:text-foreground w-fit underline-offset-2 hover:underline"
-          onClick={() => onDoor('books')}
-        >
-          {t.reportsCenterUi.accountantLink}
-        </button>
+        {!door && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {directory.map((item) => (
+              <button
+                key={String(item.id)}
+                type="button"
+                onClick={() => onDoor(item.id)}
+                className="text-left rounded-lg border px-3 py-2 hover:bg-muted/40"
+              >
+                <p className="text-sm font-medium">{item.title}</p>
+                <p className="text-xs text-muted-foreground">{item.hint}</p>
+              </button>
+            ))}
+          </div>
+        )}
+        {door && (
+          <button
+            type="button"
+            className="text-xs text-muted-foreground hover:text-foreground w-fit underline-offset-2 hover:underline"
+            onClick={() => onDoor(null)}
+          >
+            {t.reportsCenterUi.backHome}
+          </button>
+        )}
         {selected === 'vendas' && (
           <Suspense fallback={<ReportFallback />}>
             <SalesAnalysisReport />
@@ -277,8 +265,9 @@ export function ReportsSnapshot({
               </Button>
               <p className="text-sm text-muted-foreground">{t.reportsCenterUi.monthEndPackDesc}</p>
             </div>
+            <ReportPicker options={fechoOptions} value={fechoView} onChange={setFechoView} />
             <Suspense fallback={<ReportFallback />}>
-              <IncomeStatementReport />
+              {fechoView === 'income' ? <IncomeStatementReport /> : <MonthControlReport />}
             </Suspense>
           </div>
         )}

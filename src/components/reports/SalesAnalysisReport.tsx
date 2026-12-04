@@ -11,6 +11,7 @@ import PivotReportView from '@/components/reports/PivotReportView';
 import { DailySalesDetailReport } from '@/components/reports/DailySalesDetailReport';
 import { buildSalesPivot } from '@/lib/reports/salesPivot';
 import { mergeNetReportSales } from '@/lib/reports/netSales';
+import { normalizePosPaymentMethod } from '@/lib/posShiftSales';
 import { useSalesPivotContext } from '@/components/reports/useSalesPivotContext';
 import { ReportPicker, type ReportOption } from '@/components/reports/ReportPicker';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
@@ -43,7 +44,7 @@ export default function SalesAnalysisReport({
   const reportBranchId = selectedBranch === 'all' ? undefined : selectedBranch;
 
   const cnDateFrom = comparePrevious && previousPeriod ? previousPeriod.dateFrom : dateFrom;
-  const { creditNotes } = useReportCreditNotes(reportBranchId, { dateFrom: cnDateFrom, dateTo });
+  const { creditNotes, debitNotes, truncated: notesTruncated } = useReportCreditNotes(reportBranchId, { dateFrom: cnDateFrom, dateTo });
 
   const filteredSales = useMemo(
     () =>
@@ -51,8 +52,8 @@ export default function SalesAnalysisReport({
         dateFrom,
         dateTo,
         branchId: reportBranchId,
-      }),
-    [sales, creditNotes, dateFrom, dateTo, reportBranchId],
+      }, debitNotes),
+    [sales, creditNotes, debitNotes, dateFrom, dateTo, reportBranchId],
   );
 
   const prevFilteredSales = useMemo(() => {
@@ -61,20 +62,21 @@ export default function SalesAnalysisReport({
       dateFrom: previousPeriod.dateFrom,
       dateTo: previousPeriod.dateTo,
       branchId: reportBranchId,
-    });
-  }, [comparePrevious, previousPeriod, previousSales, creditNotes, reportBranchId]);
+    }, debitNotes);
+  }, [comparePrevious, previousPeriod, previousSales, creditNotes, debitNotes, reportBranchId]);
 
   const clientSummary = useMemo(() => {
+    const invoices = filteredSales.filter((s) => !String(s.id).startsWith('cn:'));
     const totalRevenue = filteredSales.reduce((sum, s) => sum + s.total, 0);
-    const totalTransactions = filteredSales.length;
+    const totalTransactions = invoices.length;
     const totalItems = filteredSales.reduce((sum, s) => sum + s.items.reduce((is, i) => is + i.quantity, 0), 0);
     const totalTax = filteredSales.reduce((sum, s) => sum + s.taxAmount, 0);
     const avgTicket = totalTransactions > 0 ? totalRevenue / totalTransactions : 0;
-    const byPaymentMethod = {
-      cash: filteredSales.filter((s) => s.paymentMethod === 'cash').reduce((sum, s) => sum + s.total, 0),
-      card: filteredSales.filter((s) => s.paymentMethod === 'card').reduce((sum, s) => sum + s.total, 0),
-      transfer: filteredSales.filter((s) => s.paymentMethod === 'transfer').reduce((sum, s) => sum + s.total, 0),
-    };
+    const pay = (method: string) =>
+      invoices
+        .filter((s) => normalizePosPaymentMethod(s.paymentMethod) === method)
+        .reduce((sum, s) => sum + s.total, 0);
+    const byPaymentMethod = { cash: pay('cash'), card: pay('card'), transfer: pay('transfer') };
     return { totalRevenue, totalTransactions, totalItems, totalTax, avgTicket, byPaymentMethod };
   }, [filteredSales]);
 
@@ -148,7 +150,7 @@ export default function SalesAnalysisReport({
 
   return (
     <div className="space-y-3">
-      <ReportTruncationBanner truncated={truncated} />
+      <ReportTruncationBanner truncated={truncated || notesTruncated} />
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-base font-semibold flex items-center gap-2">
           <TrendingUp className="w-4 h-4" />

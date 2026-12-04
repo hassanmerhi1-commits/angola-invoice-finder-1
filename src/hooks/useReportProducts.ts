@@ -90,3 +90,13 @@ export function reportUnitCost(p: Pick<Product, 'avgCost' | 'cost'> | undefined)
   if (Number.isFinite(avg) && avg > 0) return avg;
   return Number(p.cost) || 0;
 }
+
+/** Cost saved on the sale. Today's average is only used when that day has no cost on record. */
+export function lineUnitCost(
+  item: { unitCost?: number } | undefined,
+  product?: Pick<Product, 'avgCost' | 'cost'>,
+): number {
+  const stored = Number(item?.unitCost);
+  if (Number.isFinite(stored) && stored > 0) return stored;
+  return reportUnitCost(product);
+}

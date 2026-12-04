@@ -7,11 +7,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBranchScope } from '@/hooks/useBranchScope';
 import { useSyncedBranchFilter } from '@/hooks/useSyncedBranchFilter';
-import { REPORT_SALES_LIMIT } from '@/contexts/ReportsPeriodContext';
 import { useSales } from '@/hooks/useERP';
 import { useReportSales } from '@/hooks/useReportSales';
-import { reportUnitCost, useReportProducts } from '@/hooks/useReportProducts';
+import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
+import { lineUnitCost, useReportProducts } from '@/hooks/useReportProducts';
 import { normalizeProductSkuKey } from '@/lib/productDedupe';
+import { mergeNetReportSales } from '@/lib/reports/netSales';
 import { useCompanyLogo } from '@/hooks/useCompanyLogo';
 import { Download, Printer, FileDown, Package } from 'lucide-react';
 import { format, startOfMonth, endOfMonth } from 'date-fns';
@@ -86,15 +87,18 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
     light: false,
     dateFrom,
     dateTo,
-    limit: REPORT_SALES_LIMIT,
+    complete: true,
   });
   const sales = embedded ? reportSales.sales : standaloneSales;
+  const reportBranchId = selectedBranch === 'all' ? undefined : selectedBranch || apiBranchId;
+  const { creditNotes, debitNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
 
   const { groups, grandTotal } = useMemo(() => {
-    const inRange = (raw?: string) => {
-      const d = raw ? String(raw).slice(0, 10) : '';
-      return !!d && d >= dateFrom && d <= dateTo;
-    };
+    const netSales = mergeNetReportSales(sales, creditNotes, {
+      dateFrom,
+      dateTo,
+      branchId: reportBranchId,
+    }, debitNotes);
 
     type Acc = {
       code: string;
@@ -109,14 +113,7 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
     };
     const byProduct: Record<string, Acc> = {};
 
-    sales
-      .filter(
-        (s) =>
-          s.status === 'completed' &&
-          inRange(s.createdAt) &&
-          (selectedBranch === 'all' || s.branchId === selectedBranch),
-      )
-      .forEach((s) => {
+    netSales.forEach((s) => {
         s.items.forEach((item) => {
           const info = lookup(item.productId, item.sku);
           const key = normalizeProductSkuKey(item.sku) || item.productId || item.productName;
@@ -126,7 +123,7 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
               name: info?.name || item.productName || '',
               category: info?.category || t.salesAnalysisUi.noCategory,
               stock: Number(info?.stock) || 0,
-              cost: reportUnitCost(info),
+              cost: 0,
               qty: 0,
               base: 0,
               vat: 0,
@@ -136,6 +133,7 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
           const acc = byProduct[key];
           const qty = Number(item.quantity || 0);
           acc.qty += qty;
+          acc.cost += lineUnitCost(item, info) * qty;
           acc.base += Number(item.subtotal || 0);
           acc.vat += Number(item.taxAmount || 0);
           if (item.taxRate) acc.taxRate = Number(item.taxRate);
@@ -144,7 +142,7 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
 
     const groupMap: Record<string, ProductRow[]> = {};
     Object.values(byProduct).forEach((acc) => {
-      const cost = acc.cost * acc.qty;
+      const cost = acc.cost;
       const profit = acc.base - cost;
       const row: ProductRow = {
         code: acc.code,
@@ -185,7 +183,7 @@ export default function SalesByProductReport(props: SalesByProductReportProps = 
       .sort((a, b) => a.name.localeCompare(b.name));
 
     return { groups: result, grandTotal: grand };
-  }, [sales, lookup, dateFrom, dateTo, selectedBranch, t.salesAnalysisUi.noCategory]);
+  }, [sales, creditNotes, debitNotes, lookup, dateFrom, dateTo, reportBranchId, t.salesAnalysisUi.noCategory]);
 
   const fmt = (n: number) =>
     new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n || 0);

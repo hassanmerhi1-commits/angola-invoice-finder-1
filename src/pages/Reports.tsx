@@ -27,6 +27,7 @@ const TAB_TO_DOOR: Record<string, SnapshotDoor> = {
   vat: 'iva',
   financial: 'fecho',
   'income-statement': 'fecho',
+  'month-control': 'fecho',
   'balance-sheet': 'fecho',
   'trial-balance': 'books',
   'cash-flow': 'books',
@@ -44,7 +45,7 @@ const DOOR_TO_TAB: Record<Exclude<SnapshotDoor, null>, string> = {
   receber: 'receivables',
   pagar: 'payables',
   stock: 'stock-valuation',
-  fecho: 'income-statement',
+  fecho: 'month-control',
   iva: 'vat',
   books: 'trial-balance',
 };

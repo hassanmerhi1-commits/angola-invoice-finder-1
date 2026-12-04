@@ -10,6 +10,7 @@ import { treasuryMovement, type TbRow } from '@/lib/reports/incomeStatement';
 import { Download, Wallet, Loader2, Printer, FileDown } from 'lucide-react';
 import { format, eachDayOfInterval, parseISO } from 'date-fns';
 import { api } from '@/lib/api/client';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
 import { useTranslation } from '@/i18n';
 import { buildDataTableHtml, exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
@@ -69,8 +70,14 @@ export default function CashFlowReport({
       setLoading(true);
       const errors: string[] = [];
       const [payRes, tbRes] = await Promise.all([
-        api.payments
-          .list({ branchId: apiBranchId || undefined, limit: 10000, dateFrom, dateTo })
+        loadAllPages<PaymentRow>((offset, limit) =>
+          api.payments
+            .list({ branchId: apiBranchId || undefined, limit, offset, dateFrom, dateTo })
+            .then((res) => {
+              if (!Array.isArray(res.data)) throw new Error(res.error || t.common.loadFailed);
+              return res.data as PaymentRow[];
+            }),
+        ).then((page) => ({ data: page.rows, error: undefined as string | undefined }))
           .catch((e: unknown) => ({ data: undefined, error: errorOf(e) })),
         api.chartOfAccounts
           .getTrialBalance(dateFrom, dateTo, apiBranchId || undefined)

@@ -16,6 +16,7 @@ import { format, parseISO } from 'date-fns';
 import { useTranslation } from '@/i18n';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
 import { api } from '@/lib/api/client';
+import { loadAllPages } from '@/lib/reports/loadAllPages';
 import { isGenericPartyName, isPlaceholderNif } from '@/lib/accountStatement';
 import { buildReportHtml, escapeHtml, exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 
@@ -71,7 +72,7 @@ export default function ClientStatementReport() {
     paymentTerms?: string;
   }>>([]);
 
-  const { creditNotes } = useReportCreditNotes(apiBranchId, { dateFrom, dateTo });
+  const { creditNotes, debitNotes } = useReportCreditNotes(apiBranchId, { dateFrom, dateTo });
 
   const selectedClientData = useMemo(() => {
     return clients.find((c) => c.id === selectedClient)
@@ -103,13 +104,16 @@ export default function ClientStatementReport() {
     }
     let cancelled = false;
     (async () => {
-      const res = await api.payments.list({
-        entityType: 'customer',
-        entityId: selectedClient,
-        branchId: apiBranchId || undefined,
-        limit: 5000,
-      });
-      if (!cancelled) setReceipts(Array.isArray(res.data) ? res.data : []);
+      const page = await loadAllPages((offset, limit) =>
+        api.payments.list({
+          entityType: 'customer',
+          entityId: selectedClient,
+          branchId: apiBranchId || undefined,
+          limit,
+          offset,
+        }).then((res) => (Array.isArray(res.data) ? res.data : [])),
+      );
+      if (!cancelled) setReceipts(page.rows);
     })();
     return () => {
       cancelled = true;
@@ -178,6 +182,36 @@ export default function ClientStatementReport() {
       });
     }
 
+    for (const note of debitNotes) {
+      if (String(note.status) !== 'issued' && String(note.status) !== 'transmitted') continue;
+      const noteDate = String(note.issuedAt || note.createdAt || '').slice(0, 10);
+      if (noteDate < dateFrom || noteDate > dateTo) continue;
+      let matched = matchesClient(
+        { customerNif: note.customerNif, customerName: note.customerName },
+        selectedClientData,
+      );
+      if (!matched && !note.customerNif && !note.customerName && note.originalInvoiceId) {
+        const orig = sales.find((s) => s.id === note.originalInvoiceId);
+        matched = !!(
+          orig &&
+          matchesClient(
+            { clientId: orig.clientId, customerNif: orig.customerNif, customerName: orig.customerName },
+            selectedClientData,
+          )
+        );
+      }
+      if (!matched) continue;
+      raw.push({
+        id: note.id,
+        date: note.issuedAt || note.createdAt,
+        type: 'debit_note',
+        reference: note.documentNumber,
+        description: `${t.reportsUi.debitNote} — ${note.originalInvoiceNumber || ''}`.trim(),
+        debit: Number(note.total || 0),
+        credit: 0,
+      });
+    }
+
     for (const pay of receipts) {
       const pType = String(pay.payment_type || pay.paymentType || '').toLowerCase();
       if (pType && pType !== 'receipt' && !pType.startsWith('rec')) continue;
@@ -210,11 +244,13 @@ export default function ClientStatementReport() {
     selectedClientData,
     sales,
     creditNotes,
+    debitNotes,
     receipts,
     dateFrom,
     dateTo,
     t.reportsUi.invoice,
     t.reportsUi.creditNote,
+    t.reportsUi.debitNote,
     t.reportsUi.payment,
   ]);
 

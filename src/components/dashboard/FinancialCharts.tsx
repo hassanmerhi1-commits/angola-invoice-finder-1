@@ -4,7 +4,7 @@ import { useTranslation } from '@/i18n';
 import { isDemoMode } from '@/lib/api/config';
 import { useBranchScope } from '@/hooks/useBranchScope';
 import { useSales } from '@/hooks/useERP';
-import { reportUnitCost, useReportProducts, type ReportProductLookup } from '@/hooks/useReportProducts';
+import { lineUnitCost, reportUnitCost, useReportProducts, type ReportProductLookup } from '@/hooks/useReportProducts';
 import type { Sale, Product } from '@/types/erp';
 import {
   BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, AreaChart, Area,
@@ -452,7 +452,7 @@ export function ProfitMarginWidget() {
       for (const item of (sale.items || [])) {
         const revenue = saleLineRevenue(item);
         const qty = Number(item.quantity) || 0;
-        const cost = reportUnitCost(lookup(item.productId, item.sku)) * qty;
+        const cost = lineUnitCost(item, lookup(item.productId, item.sku)) * qty;
         totalRevenue += revenue;
         totalCost += cost;
       }

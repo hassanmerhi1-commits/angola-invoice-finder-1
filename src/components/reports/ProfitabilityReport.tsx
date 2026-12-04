@@ -32,7 +32,7 @@ export default function ProfitabilityReport({
   const setViewTab = onViewChange ?? setInternalViewTab;
 
   const reportBranchId = selectedBranch === 'all' ? undefined : selectedBranch;
-  const { creditNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
+  const { creditNotes, debitNotes } = useReportCreditNotes(reportBranchId, { dateFrom, dateTo });
 
   const filteredSales = useMemo(
     () =>
@@ -40,8 +40,8 @@ export default function ProfitabilityReport({
         dateFrom,
         dateTo,
         branchId: reportBranchId,
-      }),
-    [sales, creditNotes, dateFrom, dateTo, reportBranchId],
+      }, debitNotes),
+    [sales, creditNotes, debitNotes, dateFrom, dateTo, reportBranchId],
   );
 
   const itemPivot = useMemo(() => buildSalesPivot(filteredSales, 'item', pivotCtx), [filteredSales, pivotCtx]);

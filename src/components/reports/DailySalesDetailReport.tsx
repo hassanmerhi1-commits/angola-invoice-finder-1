@@ -1,8 +1,9 @@
 import { useState, useRef, useMemo } from 'react';
 import { useBranchScope } from '@/hooks/useBranchScope';
-import { REPORT_SALES_LIMIT } from '@/contexts/ReportsPeriodContext';
 import { useSales, useCategories } from '@/hooks/useERP';
-import { reportUnitCost, useReportProducts } from '@/hooks/useReportProducts';
+import { lineUnitCost, useReportProducts } from '@/hooks/useReportProducts';
+import { useReportCreditNotes } from '@/hooks/useReportCreditNotes';
+import { creditNotesToNegativeSales, debitNotesToSales } from '@/lib/reports/netSales';
 import { Sale, SaleItem, Product } from '@/types/erp';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -74,9 +75,13 @@ export function DailySalesDetailReport({
     light: false,
     dateFrom: startDate,
     dateTo: endDate,
-    limit: REPORT_SALES_LIMIT,
+    complete: true,
   });
   const { lookup } = useReportProducts(effectiveBranchId, { enabled: open });
+  const { creditNotes, debitNotes } = useReportCreditNotes(effectiveBranchId, {
+    dateFrom: startDate,
+    dateTo: endDate,
+  });
   const { categories } = useCategories();
   const printRef = useRef<HTMLDivElement>(null);
   
@@ -96,10 +101,15 @@ export function DailySalesDetailReport({
     return `${y}-${m}-${day}`;
   };
 
-  const daySales = sales.filter((sale) => {
-    const saleDate = saleLocalDate(sale.createdAt);
-    return saleDate >= startDate && saleDate <= endDate;
-  });
+  const daySales = [
+    ...sales.filter((sale) => sale.status === 'completed' && saleLocalDate(sale.createdAt) >= startDate && saleLocalDate(sale.createdAt) <= endDate),
+    ...creditNotesToNegativeSales(creditNotes).filter(
+      (sale) => saleLocalDate(sale.createdAt) >= startDate && saleLocalDate(sale.createdAt) <= endDate,
+    ),
+    ...debitNotesToSales(debitNotes).filter(
+      (sale) => saleLocalDate(sale.createdAt) >= startDate && saleLocalDate(sale.createdAt) <= endDate,
+    ),
+  ];
 
   // Get unique IVA rates from sales
   const uniqueIvaRates = useMemo(() => {
@@ -129,7 +139,7 @@ export function DailySalesDetailReport({
     daySales.forEach(sale => {
       sale.items.forEach(item => {
         const product = lookup(item.productId, item.sku);
-        const totalCost = reportUnitCost(product) * item.quantity;
+        const totalCost = lineUnitCost(item, product) * item.quantity;
         const subtotalWithoutIVA = Number(item.subtotal) || 0;
         const storedTax = Number(item.taxAmount);
         const ivaAmount =
