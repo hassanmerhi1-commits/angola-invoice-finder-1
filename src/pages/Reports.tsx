@@ -131,7 +131,7 @@ function ReportsInner() {
     try {
       const tb = await api.chartOfAccounts.getTrialBalance(packFrom, packTo, apiBranchId);
       if (tb.data?.length) {
-        const rows = tb.data.filter((row: { is_header?: boolean }) => !row.is_header);
+        const rows = tb.data;
         trialSheet = rows.map((row: Record<string, unknown>) => ({
           Code: row.code,
           Name: row.name,
@@ -157,7 +157,6 @@ function ReportsInner() {
       const rows = Array.isArray(bs.data?.rows) ? bs.data.rows : [];
       if (rows.length) {
         balanceSheet = rows
-          .filter((row: { is_header?: boolean }) => !row.is_header)
           .map((row: Record<string, unknown>) => ({
             Code: row.code,
             Name: row.name,

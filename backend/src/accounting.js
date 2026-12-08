@@ -255,10 +255,108 @@ async function allocateUniqueSaleInvoiceNumber(client, documentType, prefix, sco
  */
 async function findAccountByCode(client, code) {
   const result = await client.query(
-    'SELECT id, code, name FROM chart_of_accounts WHERE code = $1 AND is_active = true',
+    'SELECT id, code, name, is_header FROM chart_of_accounts WHERE code = $1 AND is_active = true',
     [code]
   );
   return result.rows[0] || null;
+}
+
+function isHeaderAccount(account) {
+  const v = account?.is_header;
+  return v === true || v === 1 || v === '1' || v === 't' || v === 'true';
+}
+
+/** 311 / 321 keep their own rule (refused for operational posts, allowed for manual ones). */
+const ENTITY_PARENT_CODES = new Set(['311', '321']);
+
+/** 613 → 61300000: sequence 0 under the header, never a number the leaf counter hands out. */
+function generalPostingLeafCode(headerCode) {
+  const code = String(headerCode || '').trim();
+  if (!/^\d+$/.test(code) || code.length >= 8) return '';
+  return code.padEnd(8, '0');
+}
+
+function headerAccountError(code) {
+  const error = new Error(`Conta ${code} é um grupo. Escolha uma conta por baixo dela.`);
+  error.status = 400;
+  return error;
+}
+
+/** The "<header> — geral" leaf for system posts that name a header, created on first use. */
+async function ensureGeneralPostingLeaf(client, headerCode) {
+  const leafCode = generalPostingLeafCode(headerCode);
+  if (!leafCode) throw headerAccountError(headerCode);
+
+  const headerResult = await client.query(
+    `SELECT id, code, name, account_type, account_nature, level, display_tab
+     FROM chart_of_accounts WHERE code = $1 LIMIT 1`,
+    [headerCode],
+  );
+  const header = headerResult.rows[0];
+  if (!header) throw headerAccountError(headerCode);
+
+  const existing = await client.query(
+    'SELECT id, code, name, is_header, is_active FROM chart_of_accounts WHERE code = $1 LIMIT 1',
+    [leafCode],
+  );
+  let leaf = existing.rows[0];
+  if (!leaf) {
+    await client.query(
+      `INSERT INTO chart_of_accounts
+         (id, code, name, description, account_type, account_nature, level, is_header, is_active,
+          parent_id, opening_balance, current_balance, display_tab)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, false, true, $8, 0, 0, $9)
+       ON CONFLICT (code) DO NOTHING`,
+      [
+        randomUUID(),
+        leafCode,
+        `${String(header.name || headerCode).trim()} — geral`,
+        `Lançamentos do sistema dirigidos ao grupo ${headerCode}`,
+        header.account_type,
+        header.account_nature,
+        (parseInt(header.level, 10) || 1) + 1,
+        header.id,
+        header.display_tab || null,
+      ],
+    );
+    const { runOptionalInSavepoint } = require('./lib/pgSavepoint');
+    await runOptionalInSavepoint(client, 'general_leaf_children', async () => {
+      await client.query(
+        `UPDATE chart_of_accounts SET children_count = (
+           SELECT COUNT(*) FROM chart_of_accounts WHERE parent_id = $1 AND is_active = true
+         ) WHERE id = $1`,
+        [header.id],
+      );
+    });
+    const created = await client.query(
+      'SELECT id, code, name, is_header, is_active FROM chart_of_accounts WHERE code = $1 LIMIT 1',
+      [leafCode],
+    );
+    leaf = created.rows[0];
+    if (leaf) console.log(`[ACCOUNTING] Created general leaf ${leafCode} under ${headerCode}`);
+  }
+  const inactive = leaf && (leaf.is_active === false || leaf.is_active === 0 || leaf.is_active === 'f');
+  if (!leaf || isHeaderAccount(leaf) || inactive) {
+    throw new Error(`Conta ${headerCode} é um grupo e ${leafCode} não está disponível para lançamentos.`);
+  }
+  return leaf;
+}
+
+/**
+ * Account a journal line really lands on. Reports and statements list leaves, so a
+ * header never receives a line: a person choosing one is refused, a system default
+ * that names one is sent to its general leaf.
+ */
+async function resolvePostingAccount(client, accountCode, { rejectHeader = false } = {}) {
+  const account = await findAccountByCode(client, accountCode);
+  if (!account) {
+    throw new Error(`Conta contabilística não encontrada: ${accountCode}`);
+  }
+  if (!isHeaderAccount(account)) return account;
+  const code = String(account.code || '').trim();
+  if (ENTITY_PARENT_CODES.has(code)) return account;
+  if (rejectHeader) throw headerAccountError(code);
+  return ensureGeneralPostingLeaf(client, code);
 }
 
 /**
@@ -324,7 +422,7 @@ async function createJournalEntry(client, params) {
   const totalDebit = roundMoney(lines.reduce((sum, l) => sum + (l.debit || 0), 0));
   const totalCredit = roundMoney(lines.reduce((sum, l) => sum + (l.credit || 0), 0));
 
-  if (Math.abs(totalDebit - totalCredit) > 0.01) {
+  if (Math.abs(totalDebit - totalCredit) >= 0.005) {
     throw new Error(`Journal entry not balanced: Debit=${totalDebit.toFixed(2)}, Credit=${totalCredit.toFixed(2)}. Difference=${Math.abs(totalDebit - totalCredit).toFixed(2)}`);
   }
 
@@ -354,10 +452,9 @@ async function createJournalEntry(client, params) {
       continue;
     }
 
-    const account = await findAccountByCode(client, line.accountCode);
-    if (!account) {
-      throw new Error(`Conta contabilística não encontrada: ${line.accountCode}`);
-    }
+    const account = await resolvePostingAccount(client, line.accountCode, {
+      rejectHeader: params.rejectHeaderAccounts === true,
+    });
 
     // Control accounts 321/311 must not receive operational AP/AR lines.
     // Manual / adjustment journals may still post to the parent when needed.
@@ -439,10 +536,15 @@ function isEditableJournalReferenceType(referenceType) {
  * Keeps the same entry_number / id for audit continuity.
  */
 async function updateJournalEntry(client, entryId, params) {
-  const { description, lines, entryDate, createdBy } = params;
+  const { description, entryDate, createdBy } = params;
+  const lines = (params.lines || []).map((line) => ({
+    ...line,
+    debit: roundMoney(Number(line.debit) || 0),
+    credit: roundMoney(Number(line.credit) || 0),
+  }));
 
   if (!entryId) throw new Error('Journal entry id is required');
-  if (!lines || lines.length === 0) {
+  if (lines.length === 0) {
     throw new Error('Journal entry must have at least one line');
   }
   if (!description) {
@@ -474,9 +576,9 @@ async function updateJournalEntry(client, entryId, params) {
   await assertPeriodOpenForJournal(client, entry.entry_date);
   await assertPeriodOpenForJournal(client, newDate);
 
-  const totalDebit = lines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0);
-  const totalCredit = lines.reduce((sum, l) => sum + (Number(l.credit) || 0), 0);
-  if (Math.abs(totalDebit - totalCredit) > 0.01) {
+  const totalDebit = roundMoney(lines.reduce((sum, l) => sum + l.debit, 0));
+  const totalCredit = roundMoney(lines.reduce((sum, l) => sum + l.credit, 0));
+  if (Math.abs(totalDebit - totalCredit) >= 0.005) {
     throw new Error(
       `Journal entry not balanced: Debit=${totalDebit.toFixed(2)}, Credit=${totalCredit.toFixed(2)}. `
       + `Difference=${Math.abs(totalDebit - totalCredit).toFixed(2)}`,
@@ -521,14 +623,10 @@ async function updateJournalEntry(client, entryId, params) {
   );
 
   for (const line of lines) {
-    const debit = Number(line.debit) || 0;
-    const credit = Number(line.credit) || 0;
+    const { debit, credit } = line;
     if (debit === 0 && credit === 0) continue;
 
-    const account = await findAccountByCode(client, line.accountCode);
-    if (!account) {
-      throw new Error(`Conta contabilística não encontrada: ${line.accountCode}`);
-    }
+    const account = await resolvePostingAccount(client, line.accountCode, { rejectHeader: true });
 
     const acctCode = String(account.code || line.accountCode || '').trim();
     const allowParent =
@@ -622,6 +720,20 @@ async function normalizeJournalAccountIds(client) {
 }
 
 /**
+ * opening_balance is typed on the account's normal side (as the trial balance reads it);
+ * current_balance is always debit-positive, so a credit-nature opening counts negative.
+ */
+function debitSignedOpeningSql(alias = '') {
+  const p = alias ? `${alias}.` : '';
+  return `(CASE WHEN ${p}account_nature = 'credit' THEN -COALESCE(${p}opening_balance, 0) ELSE COALESCE(${p}opening_balance, 0) END)`;
+}
+
+function debitSignedOpening(nature, opening) {
+  const amount = Number(opening) || 0;
+  return String(nature || '').toLowerCase() === 'credit' ? -amount : amount;
+}
+
+/**
  * Fast path for CoA page refresh: normalize code→UUID, then aggregate by account_id
  * only (indexed). Avoids the slow OR-join that timed out on city Tailscale.
  */
@@ -664,7 +776,7 @@ async function fastRecomputeCoaCurrentBalances(client) {
         LEFT JOIN code_net c ON c.id = CAST(coa2.id AS TEXT)
       )
       UPDATE chart_of_accounts coa
-      SET current_balance = COALESCE(coa.opening_balance, 0) + COALESCE(n.net, 0),
+      SET current_balance = ${debitSignedOpeningSql('coa')} + COALESCE(n.net, 0),
           updated_at = CURRENT_TIMESTAMP
       FROM nets n
       WHERE CAST(coa.id AS TEXT) = n.id
@@ -699,7 +811,7 @@ async function recomputeCoaCurrentBalances(client, accountIds) {
   if (ids) {
     const r = await client.query(
       `UPDATE chart_of_accounts coa
-       SET current_balance = COALESCE(coa.opening_balance, 0) + COALESCE(j.net, 0),
+       SET current_balance = ${debitSignedOpeningSql('coa')} + COALESCE(j.net, 0),
            updated_at = CURRENT_TIMESTAMP
        FROM (
          SELECT coa2.id AS id,
@@ -719,7 +831,7 @@ async function recomputeCoaCurrentBalances(client, accountIds) {
     );
     await client.query(
       `UPDATE chart_of_accounts
-       SET current_balance = COALESCE(opening_balance, 0),
+       SET current_balance = ${debitSignedOpeningSql()},
            updated_at = CURRENT_TIMESTAMP
        WHERE (
            CAST(id AS TEXT) = ANY($1::text[])
@@ -740,7 +852,7 @@ async function recomputeCoaCurrentBalances(client, accountIds) {
   try {
     const r = await client.query(
       `UPDATE chart_of_accounts coa
-       SET current_balance = COALESCE(coa.opening_balance, 0) + COALESCE(j.net, 0),
+       SET current_balance = ${debitSignedOpeningSql('coa')} + COALESCE(j.net, 0),
            updated_at = CURRENT_TIMESTAMP
        FROM (
          SELECT coa2.id AS id,
@@ -755,7 +867,7 @@ async function recomputeCoaCurrentBalances(client, accountIds) {
     );
     await client.query(
       `UPDATE chart_of_accounts
-       SET current_balance = COALESCE(opening_balance, 0),
+       SET current_balance = ${debitSignedOpeningSql()},
            updated_at = CURRENT_TIMESTAMP
        WHERE NOT EXISTS (
          SELECT 1
@@ -768,7 +880,7 @@ async function recomputeCoaCurrentBalances(client, accountIds) {
   } catch (e) {
     // SQLite fallback: per-account recompute
     console.warn('[ACCOUNTING] bulk COA recompute failed, using row loop:', e.message);
-    const accounts = await client.query(`SELECT id, code, COALESCE(opening_balance, 0) AS opening_balance FROM chart_of_accounts`);
+    const accounts = await client.query(`SELECT id, code, ${debitSignedOpeningSql()} AS opening_balance FROM chart_of_accounts`);
     let updated = 0;
     for (const acc of accounts.rows || []) {
       const netRes = await client.query(
@@ -798,6 +910,9 @@ module.exports = {
   updateJournalEntry,
   isEditableJournalReferenceType,
   findAccountByCode,
+  isHeaderAccount,
+  generalPostingLeafCode,
+  resolvePostingAccount,
   generateSequenceNumber,
   peekSequenceNumber,
   sequenceUnavailableError,
@@ -815,4 +930,6 @@ module.exports = {
   normalizeJournalAccountIds,
   fastRecomputeCoaCurrentBalances,
   recomputeCoaCurrentBalances,
+  debitSignedOpening,
+  debitSignedOpeningSql,
 };

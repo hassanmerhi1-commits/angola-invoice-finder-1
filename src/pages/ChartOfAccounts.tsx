@@ -458,13 +458,12 @@ export default function ChartOfAccounts() {
 
   // Summary totals
   const totals = useMemo(() => {
+    // current_balance is each row's own lines, so headers holding legacy postings count once too.
     return filteredAccounts.reduce((acc, a) => {
-      if (!a.is_header) {
-        const bal = Number(a.current_balance) || 0;
-        if (bal >= 0) acc.debit += bal;
-        else acc.credit += Math.abs(bal);
-        acc.balance += bal;
-      }
+      const bal = Number(a.current_balance) || 0;
+      if (bal >= 0) acc.debit += bal;
+      else acc.credit += Math.abs(bal);
+      acc.balance += bal;
       return acc;
     }, { debit: 0, credit: 0, balance: 0 });
   }, [filteredAccounts]);

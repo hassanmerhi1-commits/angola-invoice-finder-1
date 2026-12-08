@@ -232,6 +232,61 @@ async function resolveMirrorEntryNumber(entryNumber, branchId, entryId) {
   return `${base}@${suffix}-${String(entryId || crypto.randomUUID()).slice(0, 6)}`;
 }
 
+/**
+ * A branch can post to a leaf HQ has not received yet (new supplier, caixa, bank). Create it
+ * from the line, under the closest HQ group by code, instead of dropping the line.
+ */
+async function ensureMirrorAccount(q, line) {
+  const code = String(line.account_code || line.accountCode || '').trim();
+  const existing = await findAccountByCode(q, code);
+  if (existing) return existing;
+
+  const parentRows = await q.query(
+    `SELECT id, code, level, account_type, account_nature FROM chart_of_accounts
+      WHERE is_active = true
+        AND LENGTH(code) < LENGTH(CAST($1 AS TEXT))
+        AND CAST($1 AS TEXT) LIKE code || '%'
+      ORDER BY LENGTH(code) DESC LIMIT 1`,
+    [code],
+  );
+  const named = String(line.account_parent_code || '').trim();
+  let parent = parentRows.rows[0] || null;
+  if (named) {
+    const exact = await q.query(
+      'SELECT id, code, level, account_type, account_nature FROM chart_of_accounts WHERE code = $1 LIMIT 1',
+      [named],
+    );
+    if (exact.rows[0]) parent = exact.rows[0];
+  }
+  const accountType = line.account_type || parent?.account_type;
+  const accountNature = line.account_nature || parent?.account_nature;
+  if (!accountType || !accountNature) {
+    throw new Error(`HQ: conta ${code} não existe e não tem grupo para a criar; o lançamento fica para reenviar.`);
+  }
+  await q.query(
+    `INSERT INTO chart_of_accounts
+       (id, code, name, account_type, account_nature, level, is_header, is_active, parent_id,
+        opening_balance, current_balance)
+     VALUES ($1, $2, $3, $4, $5, $6, false, true, $7, 0, 0)
+     ON CONFLICT (code) DO NOTHING`,
+    [
+      crypto.randomUUID(),
+      code,
+      String(line.account_name || '').trim() || `Conta ${code} (filial)`,
+      accountType,
+      accountNature,
+      (parseInt(parent?.level, 10) || 1) + 1,
+      parent?.id || null,
+    ],
+  );
+  const created = await findAccountByCode(q, code);
+  if (!created) {
+    throw new Error(`HQ: não foi possível criar a conta ${code}; o lançamento fica para reenviar.`);
+  }
+  return created;
+}
+
+/** All or nothing: a partial entry would be skipped as a duplicate on every retry. */
 async function mirrorJournalPostedEvent(payload, idempotencyKey) {
   const entry = payload?.entry;
   const lines = payload?.lines || [];
@@ -261,76 +316,90 @@ async function mirrorJournalPostedEvent(payload, idempotencyKey) {
     entry.id
   );
 
-  await db.query(
-    `INSERT INTO journal_entries (
-      id, entry_number, entry_date, description, reference_type, reference_id,
-      total_debit, total_credit, is_posted, posted_at, branch_id, created_by,
-      created_at, updated_at
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-    [
-      entry.id,
-      entryNumber,
-      entry.entry_date,
-      entry.description || '',
-      entry.reference_type || null,
-      entry.reference_id || null,
-      Number(entry.total_debit || 0),
-      Number(entry.total_credit || 0),
-      entry.is_posted !== false,
-      entry.posted_at || entry.created_at || new Date().toISOString(),
-      entry.branch_id || null,
-      entry.created_by || null,
-      entry.created_at || new Date().toISOString(),
-      entry.updated_at || entry.created_at || new Date().toISOString(),
-    ]
-  );
-
+  const client = await db.pool.connect();
   let mirroredLines = 0;
-  let skippedLines = 0;
-  for (const line of lines) {
-    const code = line.account_code || line.accountCode;
-    if (!code) {
-      skippedLines += 1;
-      continue;
+  try {
+    await client.query('BEGIN');
+    const posting = [];
+    for (const line of lines) {
+      const debit = Number(line.debit_amount ?? line.debit ?? 0);
+      const credit = Number(line.credit_amount ?? line.credit ?? 0);
+      if (debit === 0 && credit === 0) continue;
+      const code = String(line.account_code || line.accountCode || '').trim();
+      if (!code) {
+        throw new Error(`HQ: linha sem conta no lançamento ${entry.entry_number || entry.id}.`);
+      }
+      const account = await ensureMirrorAccount(client, line);
+      posting.push({ line, account, debit, credit });
+    }
+    const totalDebit = posting.reduce((sum, p) => sum + p.debit, 0);
+    const totalCredit = posting.reduce((sum, p) => sum + p.credit, 0);
+    if (!posting.length || Math.abs(totalDebit - totalCredit) >= 0.005) {
+      throw new Error(
+        `HQ: lançamento ${entry.entry_number || entry.id} não está equilibrado `
+        + `(D=${totalDebit.toFixed(2)} C=${totalCredit.toFixed(2)}).`,
+      );
     }
 
-    const account = await findAccountByCode(db, code);
-    if (!account) {
-      skippedLines += 1;
-      continue;
-    }
-
-    const lineId = line.id || crypto.randomUUID();
-    const lineDup = await db.query(`SELECT 1 FROM journal_entry_lines WHERE id = $1 LIMIT 1`, [lineId]);
-    if (lineDup.rows.length) continue;
-
-    const debit = Number(line.debit_amount ?? line.debit ?? 0);
-    const credit = Number(line.credit_amount ?? line.credit ?? 0);
-    if (debit === 0 && credit === 0) continue;
-
-    await db.query(
-      `INSERT INTO journal_entry_lines
-       (id, journal_entry_id, account_id, description, debit_amount, credit_amount, entry_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    await client.query(
+      `INSERT INTO journal_entries (
+        id, entry_number, entry_date, description, reference_type, reference_id,
+        total_debit, total_credit, is_posted, posted_at, branch_id, created_by,
+        created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
       [
-        lineId,
         entry.id,
-        account.id,
-        line.description || entry.description || '',
-        debit,
-        credit,
-        entry.entry_date || null,
+        entryNumber,
+        entry.entry_date,
+        entry.description || '',
+        entry.reference_type || null,
+        entry.reference_id || null,
+        totalDebit,
+        totalCredit,
+        entry.is_posted !== false,
+        entry.posted_at || entry.created_at || new Date().toISOString(),
+        entry.branch_id || null,
+        entry.created_by || null,
+        entry.created_at || new Date().toISOString(),
+        entry.updated_at || entry.created_at || new Date().toISOString(),
       ]
     );
-    await db.query(
-      `UPDATE chart_of_accounts
-       SET current_balance = COALESCE(current_balance, 0) + $1,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE CAST(id AS TEXT) = CAST($2 AS TEXT)
-          OR CAST(code AS TEXT) = CAST($2 AS TEXT)`,
-      [debit - credit, account.id],
-    );
-    mirroredLines += 1;
+
+    for (const { line, account, debit, credit } of posting) {
+      const lineId = line.id || crypto.randomUUID();
+      const lineDup = await client.query(`SELECT 1 FROM journal_entry_lines WHERE id = $1 LIMIT 1`, [lineId]);
+      if (lineDup.rows.length) {
+        throw new Error(`HQ: linha ${lineId} já existe noutro lançamento.`);
+      }
+      await client.query(
+        `INSERT INTO journal_entry_lines
+         (id, journal_entry_id, account_id, description, debit_amount, credit_amount, entry_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          lineId,
+          entry.id,
+          account.id,
+          line.description || entry.description || '',
+          debit,
+          credit,
+          entry.entry_date || null,
+        ]
+      );
+      await client.query(
+        `UPDATE chart_of_accounts
+         SET current_balance = COALESCE(current_balance, 0) + $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE CAST(id AS TEXT) = CAST($2 AS TEXT)`,
+        [debit - credit, account.id],
+      );
+      mirroredLines += 1;
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
   }
 
   if (idempotencyKey) {
@@ -347,7 +416,6 @@ async function mirrorJournalPostedEvent(payload, idempotencyKey) {
     id: entry.id,
     entryNumber,
     lines: mirroredLines,
-    skippedLines,
   };
 }
 

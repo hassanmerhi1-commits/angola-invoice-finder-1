@@ -4,8 +4,9 @@ const crypto = require('crypto');
 const db = require('../db');
 const { buildCoaTemplate, parseCoaTemplate } = require('../lib/coaTemplate');
 const { requirePermission } = require('../middleware/requirePermission');
+const { userHasPermission } = require('../lib/rolePermissions');
 const { buildJournalBranchFilter } = require('../lib/branchIdMatch');
-const { attachUserBranchScope, resolveListBranchId } = require('../middleware/branchScope');
+const { attachUserBranchScope, resolveListBranchId, isForeignBranch } = require('../middleware/branchScope');
 const { auditErpSafe } = require('../lib/erpAudit');
 const { fetchAccountLedger } = require('../lib/coaLedgerQuery');
 const {
@@ -15,8 +16,33 @@ const {
   movementSumExprs,
   natureClosingSql,
 } = require('../lib/journalPeriodSums');
-const { syncLinkedEntityNameFromCoa, deleteLinkedEntityFromCoa, closeDeletedLeafCodeGap, ensureLeafCodeGapsClosed } = require('../lib/entityCoaAccounts');
+const {
+  syncLinkedEntityNameFromCoa,
+  deleteLinkedEntityFromCoa,
+  closeDeletedLeafCodeGap,
+  ensureLeafCodeGapsClosed,
+  rewriteMovedCodes,
+} = require('../lib/entityCoaAccounts');
+const { debitSignedOpening, debitSignedOpeningSql } = require('../accounting');
 const { isBranchCaixaLeafCode, upsertOperationalCaixaFromAccount } = require('../lib/branchCaixaAccounts');
+
+const STATEMENT_PERMISSIONS = ['accounting_view', 'reports_financial'];
+/** One account's lines: also opened from client, supplier and bank screens. */
+const LEDGER_PERMISSIONS = [
+  ...STATEMENT_PERMISSIONS,
+  'reports_client_statement',
+  'reports_supplier_statement',
+  'client_manage',
+  'purchase_create',
+  'bank_manage',
+];
+const AMOUNT_PERMISSIONS = [...STATEMENT_PERMISSIONS, 'bank_manage'];
+
+/** The server mounts this router behind the JWT gate; a missing user is a direct (test) call. */
+function canReadAccountAmounts(user) {
+  if (!user) return true;
+  return AMOUNT_PERMISSIONS.some((id) => userHasPermission(user.role, user.permissionOverrides, id));
+}
 
 const COA_DISPLAY_TABS = new Set([
   'clientes', 'fornecedores', 'caixa', 'bancos',
@@ -91,16 +117,30 @@ async function cascadeDisplayTab(dbConn, rootId, displayTab) {
   `, [rootId]);
   const ids = (tree.rows || []).map((row) => row.id).filter(Boolean);
   if (!ids.length) return [];
-  const placeholders = ids.map((_, index) => `$${index + 4}`).join(', ');
+  const placeholders = (offset) => ids.map((_, index) => `$${index + offset}`).join(', ');
   await dbConn.query(
     `UPDATE chart_of_accounts
-     SET display_tab = $1,
-         account_type = COALESCE($2, account_type),
-         account_nature = COALESCE($3, account_nature),
-         updated_at = CURRENT_TIMESTAMP
-     WHERE id IN (${placeholders})`,
-    [tab, accounting?.accountType || null, accounting?.nature || null, ...ids],
+     SET display_tab = $1, updated_at = CURRENT_TIMESTAMP
+     WHERE id IN (${placeholders(2)})`,
+    [tab, ...ids],
   );
+  if (accounting) {
+    // Posted history is read with the account's nature, so only accounts without lines take the tab's.
+    await dbConn.query(
+      `UPDATE chart_of_accounts
+       SET account_type = $1,
+           account_nature = $2,
+           current_balance = CASE WHEN $2 = 'credit'
+             THEN -COALESCE(opening_balance, 0) ELSE COALESCE(opening_balance, 0) END
+       WHERE id IN (${placeholders(3)})
+         AND NOT EXISTS (
+           SELECT 1 FROM journal_entry_lines jel
+           WHERE CAST(jel.account_id AS TEXT) = CAST(chart_of_accounts.id AS TEXT)
+              OR CAST(jel.account_id AS TEXT) = CAST(chart_of_accounts.code AS TEXT)
+         )`,
+      [accounting.accountType, accounting.nature, ...ids],
+    );
+  }
   return ids;
 }
 
@@ -130,6 +170,73 @@ module.exports = function(broadcastTable) {
   const activeClauseSql = (alias = 'coa') => (db.engine === 'postgres'
     ? `(${alias}.is_active IS DISTINCT FROM false)`
     : `(${alias}.is_active = 1 OR ${alias}.is_active IS NULL OR ${alias}.is_active = true)`);
+
+  const flagTrue = (v) => v === true || v === 1 || v === '1' || v === 't' || v === 'true';
+  const flagFalse = (v) => v === false || v === 0 || v === '0' || v === 'f' || v === 'false';
+
+  /** Journals may store the account UUID or, on old rows, the code. */
+  async function accountHasJournalLines(q, account) {
+    const result = await q.query(
+      `SELECT 1 FROM journal_entry_lines
+        WHERE ${idText('account_id')} = ${idText('$1')}
+           OR ${idText('account_id')} = ${idText('$2')}
+        LIMIT 1`,
+      [account.id, String(account.code || '')],
+    );
+    return result.rows.length > 0;
+  }
+
+  async function accountHasActiveChildren(q, accountId) {
+    const result = await q.query(
+      `SELECT 1 FROM chart_of_accounts
+        WHERE parent_id = $1 AND ${activeClauseSql('chart_of_accounts')}
+        LIMIT 1`,
+      [accountId],
+    );
+    return result.rows.length > 0;
+  }
+
+  async function isSelfOrDescendant(q, accountId, candidateParentId) {
+    const seen = new Set();
+    let current = candidateParentId ? String(candidateParentId) : '';
+    while (current && !seen.has(current)) {
+      if (current === String(accountId)) return true;
+      seen.add(current);
+      const row = await q.query('SELECT parent_id FROM chart_of_accounts WHERE id = $1 LIMIT 1', [current]);
+      current = row.rows[0]?.parent_id ? String(row.rows[0].parent_id) : '';
+    }
+    return false;
+  }
+
+  async function hasClosedAccountingPeriod(q) {
+    try {
+      const result = await q.query(`SELECT 1 FROM accounting_periods WHERE status <> 'open' LIMIT 1`);
+      return result.rows.length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** current_balance = signed opening + posted lines, so the chart matches the trial balance. */
+  async function refreshStoredBalance(q, accountId) {
+    const account = await q.query('SELECT id, code FROM chart_of_accounts WHERE id = $1 LIMIT 1', [accountId]);
+    const row = account.rows[0];
+    if (!row) return;
+    const net = await q.query(
+      `SELECT COALESCE(SUM(COALESCE(jel.debit_amount, 0) - COALESCE(jel.credit_amount, 0)), 0) AS net
+         FROM journal_entry_lines jel
+         INNER JOIN journal_entries je ON ${idText('je.id')} = ${idText('jel.journal_entry_id')}
+        WHERE ${postedClauseSql()}
+          AND (${idText('jel.account_id')} = ${idText('$1')} OR ${idText('jel.account_id')} = ${idText('$2')})`,
+      [row.id, String(row.code || '')],
+    );
+    await q.query(
+      `UPDATE chart_of_accounts
+          SET current_balance = ${debitSignedOpeningSql()} + $1, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2`,
+      [Number(net.rows[0]?.net) || 0, row.id],
+    );
+  }
 
   /**
    * Live journal net per account — SAME match rules as GET /:id/ledger
@@ -166,11 +273,19 @@ module.exports = function(broadcastTable) {
 
   router.get('/', async (req, res) => {
     const wantLive = /^(1|true|yes)$/i.test(String(req.query.liveBalances || ''));
+    // Pickers (clients, suppliers, caixa, expenses) need codes and names; amounts need an accounting right.
+    // Another branch's caixa/bank rows stay listed (transfers pick them) but without their amounts.
+    const hideAmounts = !canReadAccountAmounts(req.user);
+    const send = (rows) => res.json(rows.map((row) => (
+      hideAmounts || isForeignBranch(req.branchScope, row.branch_id)
+        ? { ...row, current_balance: null, opening_balance: null }
+        : row
+    )));
     try {
       await ensureLeafCodeGapsClosed(db);
       const balanceExpr = wantLive
-        ? `COALESCE(coa.opening_balance, 0) + COALESCE(j.net, 0)`
-        : `COALESCE(coa.current_balance, coa.opening_balance, 0)`;
+        ? `${debitSignedOpeningSql('coa')} + COALESCE(j.net, 0)`
+        : `COALESCE(coa.current_balance, ${debitSignedOpeningSql('coa')})`;
       const joinLive = wantLive
         ? `LEFT JOIN (
           ${journalNetSubquery()}
@@ -205,7 +320,7 @@ module.exports = function(broadcastTable) {
         ORDER BY coa.code
       `);
       res.set('Cache-Control', 'no-store');
-      res.json(result.rows);
+      send(result.rows);
     } catch (error) {
       console.error('[CHART OF ACCOUNTS ERROR]', error);
       try {
@@ -216,14 +331,14 @@ module.exports = function(broadcastTable) {
             coa.branch_id, coa.created_at, coa.updated_at,
             parent.name as parent_name, parent.code as parent_code,
             COALESCE(coa.children_count, 0) as children_count,
-            COALESCE(coa.current_balance, coa.opening_balance, 0) AS current_balance
+            COALESCE(coa.current_balance, ${debitSignedOpeningSql('coa')}) AS current_balance
           FROM chart_of_accounts coa
           LEFT JOIN chart_of_accounts parent ON coa.parent_id = parent.id
           WHERE ${activeClauseSql('coa')}
           ORDER BY coa.code
         `);
         res.set('Cache-Control', 'no-store');
-        res.json(fallback.rows);
+        send(fallback.rows);
       } catch (e2) {
         res.status(500).json({ error: 'Failed to fetch accounts' });
       }
@@ -292,7 +407,7 @@ module.exports = function(broadcastTable) {
   }
 
   // Report routes must be registered before /:id
-  router.get('/reports/balance-sheet', async (req, res) => {
+  router.get('/reports/balance-sheet', requirePermission(...STATEMENT_PERMISSIONS), async (req, res) => {
     try {
       const asOf = String(req.query.as_of || '').trim();
       if (!asOf) {
@@ -305,11 +420,21 @@ module.exports = function(broadcastTable) {
       }
       const branchId = scopedBranchId || null;
 
+      // Calendar fiscal year: profit up to the previous 31 December is retained earnings.
+      const priorYearEnd = (date) => {
+        const year = Number(String(date || '').slice(0, 4));
+        return Number.isFinite(year) && year > 1900 ? `${year - 1}-12-31` : null;
+      };
+      const closingById = async (date) => {
+        if (!date) return new Map();
+        const balances = await accountBalancesAsOf(date, branchId);
+        return new Map(balances.map((row) => [row.id, Number(row.closing_balance) || 0]));
+      };
+
       const currentRows = await accountBalancesAsOf(asOf, branchId);
-      const previousRows = previousAsOf ? await accountBalancesAsOf(previousAsOf, branchId) : [];
-      const previousById = new Map(
-        previousRows.map((row) => [row.id, Number(row.closing_balance) || 0]),
-      );
+      const previousById = previousAsOf ? await closingById(previousAsOf) : new Map();
+      const yearOpenById = await closingById(priorYearEnd(asOf));
+      const previousYearOpenById = previousAsOf ? await closingById(priorYearEnd(previousAsOf)) : new Map();
 
       const rows = currentRows.map((row) => ({
         id: row.id,
@@ -321,6 +446,8 @@ module.exports = function(broadcastTable) {
         is_header: !!row.is_header,
         current_balance: Number(row.closing_balance) || 0,
         previous_balance: previousById.get(row.id) ?? 0,
+        year_open_balance: yearOpenById.get(row.id) ?? 0,
+        previous_year_open_balance: previousYearOpenById.get(row.id) ?? 0,
       }));
 
       res.json({
@@ -334,7 +461,7 @@ module.exports = function(broadcastTable) {
     }
   });
 
-  router.get('/reports/trial-balance', async (req, res) => {
+  router.get('/reports/trial-balance', requirePermission(...STATEMENT_PERMISSIONS), async (req, res) => {
     try {
       const { start_date, end_date, branchId } = req.query;
       const scopedBranchId = resolveListBranchId(req, branchId);
@@ -556,25 +683,53 @@ module.exports = function(broadcastTable) {
       const result = await runInTransaction(async (q) => {
         let inserted = 0;
         let updated = 0;
+        const keptStructure = new Set();
+        const skippedInactive = [];
+        const protectedPosted = [];
         for (const account of accounts) {
-          const changed = await q.query(
-            `UPDATE chart_of_accounts
-               SET name = $1, description = $2, account_type = $3, account_nature = $4,
-                   level = $5, is_header = $6, display_tab = $7, is_active = true,
-                   updated_at = CURRENT_TIMESTAMP
-             WHERE code = $8`,
-            [
-              account.name,
-              account.description,
-              account.account_type,
-              account.account_nature,
-              account.level,
-              account.is_header,
-              account.display_tab,
-              account.code,
-            ],
+          const found = await q.query(
+            'SELECT id, code, is_active FROM chart_of_accounts WHERE code = $1 LIMIT 1',
+            [account.code],
           );
-          if (changed.rowCount) {
+          const current = found.rows[0];
+          if (current && flagFalse(current.is_active)) {
+            skippedInactive.push(account.code);
+            keptStructure.add(account.code);
+            continue;
+          }
+          if (current && await accountHasJournalLines(q, current)) {
+            // Posted history is read with this type, nature and header flag: names only.
+            await q.query(
+              `UPDATE chart_of_accounts
+                 SET name = $1, description = $2, display_tab = $3, updated_at = CURRENT_TIMESTAMP
+               WHERE id = $4`,
+              [account.name, account.description, account.display_tab, current.id],
+            );
+            protectedPosted.push(account.code);
+            keptStructure.add(account.code);
+            updated += 1;
+            continue;
+          }
+          if (current) {
+            await q.query(
+              `UPDATE chart_of_accounts
+                 SET name = $1, description = $2, account_type = $3, account_nature = $4,
+                     level = $5, is_header = $6, display_tab = $7,
+                     current_balance = CASE WHEN $4 = 'credit'
+                       THEN -COALESCE(opening_balance, 0) ELSE COALESCE(opening_balance, 0) END,
+                     updated_at = CURRENT_TIMESTAMP
+               WHERE id = $8`,
+              [
+                account.name,
+                account.description,
+                account.account_type,
+                account.account_nature,
+                account.level,
+                account.is_header,
+                account.display_tab,
+                current.id,
+              ],
+            );
             updated += 1;
             continue;
           }
@@ -602,8 +757,12 @@ module.exports = function(broadcastTable) {
         const idByCode = new Map((idRows.rows || []).map((row) => [String(row.code), row.id]));
         const missingParents = [];
         for (const account of accounts) {
+          if (keptStructure.has(account.code)) continue;
           const parentId = account.parent_code ? (idByCode.get(account.parent_code) || null) : null;
-          if (account.parent_code && !parentId) missingParents.push(account.code);
+          if (account.parent_code && !parentId) {
+            missingParents.push(account.code);
+            continue;
+          }
           await q.query(
             'UPDATE chart_of_accounts SET parent_id = $1 WHERE code = $2',
             [parentId, account.code],
@@ -616,7 +775,7 @@ module.exports = function(broadcastTable) {
             WHERE child.parent_id = chart_of_accounts.id AND child.is_active = true
           )
         `);
-        return { inserted, updated, missingParents };
+        return { inserted, updated, missingParents, skippedInactive, protectedPosted };
       });
       if (broadcastTable) {
         try { await broadcastTable('chart_of_accounts'); } catch (_) { /* non-fatal */ }
@@ -782,6 +941,11 @@ module.exports = function(broadcastTable) {
           WHERE id = $9
           RETURNING *
         `, [name, description, account_type, account_nature, parent_id || null, level || 1, wantHeader, opening_balance || 0, claim.row.id]);
+        if (reused.rows[0]) {
+          await refreshStoredBalance(db, claim.row.id);
+          const fresh = await db.query('SELECT * FROM chart_of_accounts WHERE id = $1', [claim.row.id]);
+          reused.rows[0] = fresh.rows[0] || reused.rows[0];
+        }
         await promoteToCategoryHeader(db, parent_id);
         await broadcastTable('chart_of_accounts');
         auditErpSafe(req, {
@@ -797,9 +961,13 @@ module.exports = function(broadcastTable) {
       const result = await db.query(`
         INSERT INTO chart_of_accounts 
         (code, name, description, account_type, account_nature, parent_id, level, is_header, opening_balance, current_balance, branch_id, display_tab)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $12, $10, $11)
         RETURNING *
-      `, [code, name, description, account_type, account_nature, parent_id, level || 1, wantHeader, opening_balance || 0, branch_id, normalizeDisplayTab(display_tab)]);
+      `, [
+        code, name, description, account_type, account_nature, parent_id, level || 1, wantHeader,
+        opening_balance || 0, branch_id, normalizeDisplayTab(display_tab),
+        debitSignedOpening(account_nature, opening_balance),
+      ]);
 
       await promoteToCategoryHeader(db, parent_id);
       await broadcastTable('chart_of_accounts');
@@ -833,72 +1001,120 @@ module.exports = function(broadcastTable) {
   router.put('/:id', requirePermission('accounting_create'), async (req, res) => {
     try {
       const { id } = req.params;
-      const { 
+      const body = req.body || {};
+      const {
         code, name, description, account_type, account_nature,
-        parent_id, level, is_header, is_active, opening_balance, branch_id, display_tab
-      } = req.body;
-      const parentId = parent_id === '' || parent_id === undefined ? null : parent_id;
+        level, is_header, is_active, opening_balance, branch_id, display_tab
+      } = body;
+      const reject = (error) => res.status(400).json({ error });
 
-      // Check for duplicate code (excluding current account)
-      if (code) {
-        const existing = await db.query('SELECT id FROM chart_of_accounts WHERE code = $1 AND id != $2', [code, id]);
+      const beforeResult = await db.query('SELECT * FROM chart_of_accounts WHERE id = $1', [id]);
+      const before = beforeResult.rows[0];
+      if (!before) {
+        return res.status(404).json({ error: 'Account not found' });
+      }
+      const oldCode = String(before.code || '').trim();
+      const nextCode = code ? String(code).trim() : oldCode;
+      if (nextCode !== oldCode) {
+        const existing = await db.query('SELECT id FROM chart_of_accounts WHERE code = $1 AND id != $2', [nextCode, id]);
         if (existing.rows.length > 0) {
-          return res.status(400).json({ error: 'Account code already exists' });
+          return reject('Account code already exists');
         }
       }
 
-      const before = await db.query(
-        'SELECT id, code, name, description, branch_id FROM chart_of_accounts WHERE id = $1',
-        [id],
-      );
-      if (before.rows.length === 0) {
-        return res.status(404).json({ error: 'Account not found' });
+      const hasLines = await accountHasJournalLines(db, before);
+
+      const parentProvided = Object.prototype.hasOwnProperty.call(body, 'parent_id');
+      const parentId = parentProvided ? (body.parent_id || null) : (before.parent_id || null);
+      if (parentProvided && parentId && await isSelfOrDescendant(db, id, parentId)) {
+        return reject('Uma conta não pode ficar por baixo dela própria.');
       }
 
-      const nextBranchId = branch_id === undefined
-        ? before.rows[0]?.branch_id
-        : (branch_id || null);
-
-      const result = await db.query(`
-        UPDATE chart_of_accounts SET
-          code = COALESCE($1, code),
-          name = COALESCE($2, name),
-          description = COALESCE($3, description),
-          account_type = COALESCE($4, account_type),
-          account_nature = COALESCE($5, account_nature),
-          parent_id = $6,
-          level = COALESCE($7, level),
-          is_header = COALESCE($8, is_header),
-          is_active = COALESCE($9, is_active),
-          opening_balance = COALESCE($10, opening_balance),
-          branch_id = $12,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = $11
-        RETURNING *
-      `, [code, name, description, account_type, account_nature, parentId, level, is_header, is_active, opening_balance, id, nextBranchId]);
-
-      if (result.rows.length === 0) {
-        return res.status(404).json({ error: 'Account not found' });
+      const wasHeader = flagTrue(before.is_header);
+      const wantHeader = is_header === undefined || is_header === null ? wasHeader : flagTrue(is_header);
+      if (wantHeader && !wasHeader && hasLines) {
+        return reject('Esta conta já tem lançamentos: não pode passar a grupo.');
+      }
+      if (!wantHeader && wasHeader && await accountHasActiveChildren(db, id)) {
+        return reject('Este grupo tem contas por baixo: não pode passar a conta de movimento.');
       }
 
-      const updated = result.rows[0];
-      if (display_tab !== undefined) {
-        try {
-          await cascadeDisplayTab(db, id, display_tab);
-          updated.display_tab = normalizeDisplayTab(display_tab);
-          const accounting = accountingForTab(display_tab);
-          if (accounting) {
-            updated.account_type = accounting.accountType;
-            updated.account_nature = accounting.nature;
-          }
-        } catch (tabErr) {
-          console.warn('[CHART OF ACCOUNTS] display_tab cascade:', tabErr.message);
+      const deactivating = is_active !== undefined && is_active !== null
+        && flagFalse(is_active) && !flagFalse(before.is_active);
+      if (deactivating && hasLines) {
+        return reject('Esta conta já tem lançamentos: não pode ser desactivada.');
+      }
+      if (deactivating && await accountHasActiveChildren(db, id)) {
+        return reject('Esta conta tem contas por baixo: não pode ser desactivada.');
+      }
+
+      let nextType = account_type || before.account_type;
+      let nextNature = account_nature || before.account_nature;
+      if (hasLines && (nextType !== before.account_type || nextNature !== before.account_nature)) {
+        // The edit form sends the tab's type and nature; a tab change alone keeps the posted ones.
+        const tab = display_tab !== undefined ? accountingForTab(display_tab) : null;
+        const fromTab = !!tab
+          && (!account_type || account_type === tab.accountType)
+          && (!account_nature || account_nature === tab.nature);
+        if (!fromTab) {
+          return reject('Esta conta já tem lançamentos: o tipo e a natureza não podem mudar.');
         }
+        nextType = before.account_type;
+        nextNature = before.account_nature;
+      }
+
+      const previousOpening = Number(before.opening_balance) || 0;
+      const openingProvided = opening_balance !== undefined && opening_balance !== null && opening_balance !== '';
+      const nextOpening = openingProvided ? Number(opening_balance) : previousOpening;
+      if (!Number.isFinite(nextOpening)) {
+        return reject('Saldo inicial inválido.');
+      }
+      const openingChanged = Math.abs(nextOpening - previousOpening) >= 0.005;
+      if (openingChanged && await hasClosedAccountingPeriod(db)) {
+        return reject('Há meses fechados: corrija o saldo com um lançamento de ajuste, não com o saldo inicial.');
+      }
+
+      const nextBranchId = branch_id === undefined ? before.branch_id : (branch_id || null);
+
+      const updated = await runInTransaction(async (q) => {
+        await q.query(`
+          UPDATE chart_of_accounts SET
+            code = $1,
+            name = COALESCE($2, name),
+            description = COALESCE($3, description),
+            account_type = $4,
+            account_nature = $5,
+            parent_id = $6,
+            level = COALESCE($7, level),
+            is_header = $8,
+            is_active = COALESCE($9, is_active),
+            opening_balance = $10,
+            branch_id = $11,
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $12
+        `, [
+          nextCode, name ?? null, description ?? null, nextType, nextNature, parentId,
+          level ?? null, wantHeader, is_active ?? null, nextOpening, nextBranchId, id,
+        ]);
+        if (nextCode !== oldCode) {
+          await rewriteMovedCodes(q, [{ oldCode, newCode: nextCode }]);
+        }
+        if (display_tab !== undefined) {
+          await cascadeDisplayTab(q, id, display_tab);
+        }
+        if (openingChanged || nextNature !== before.account_nature) {
+          await refreshStoredBalance(q, id);
+        }
+        const fresh = await q.query('SELECT * FROM chart_of_accounts WHERE id = $1', [id]);
+        return fresh.rows[0];
+      });
+      if (!updated) {
+        return res.status(404).json({ error: 'Account not found' });
       }
       try {
         const linked = await syncLinkedEntityNameFromCoa(db, {
           code: updated.code,
-          oldName: before.rows[0].name,
+          oldName: before.name,
           newName: updated.name,
           description: updated.description,
         });
@@ -921,7 +1137,7 @@ module.exports = function(broadcastTable) {
         id,
         action: 'update',
         description: `Conta actualizada: ${updated.code || id} — ${updated.name || ''}`,
-        newValues: { code, name, is_active, opening_balance },
+        newValues: { code: nextCode, oldCode, name, is_active, opening_balance: nextOpening },
       });
       res.json(updated);
     } catch (error) {
@@ -1006,7 +1222,7 @@ module.exports = function(broadcastTable) {
 
   // Get account ledger — single account + date window only (see coaLedgerQuery.js).
   // Never expands children: rolling up 321/45 killed the query on busy DBs.
-  router.get('/:id/ledger', async (req, res) => {
+  router.get('/:id/ledger', requirePermission(...LEDGER_PERMISSIONS), async (req, res) => {
     try {
       const { id } = req.params;
       let { start_date, end_date, limit: limitRaw, before_date, before_id } = req.query;
@@ -1066,7 +1282,7 @@ module.exports = function(broadcastTable) {
         res.set('X-Ledger-Start', result.startDate);
         res.set('X-Ledger-End', result.endDate);
       }
-      res.json(result.rows);
+      res.json(result.rows.filter((row) => !isForeignBranch(req.branchScope, row.branch_id)));
     } catch (error) {
       console.error('[CHART OF ACCOUNTS ERROR]', error);
       res.status(500).json({ error: error.message || 'Failed to fetch account ledger' });
@@ -1074,7 +1290,7 @@ module.exports = function(broadcastTable) {
   });
 
   // Get account balance with movements
-  router.get('/:id/balance', async (req, res) => {
+  router.get('/:id/balance', requirePermission(...LEDGER_PERMISSIONS), async (req, res) => {
     try {
       const { id } = req.params;
       const { start_date, end_date } = req.query;
@@ -1089,11 +1305,22 @@ module.exports = function(broadcastTable) {
         params.push(start_date, end_date);
       }
 
+      let branchFilter = '';
+      const forcedBranchId = req.branchScope?.forceBranchId || null;
+      if (forcedBranchId) {
+        const branchClause = await buildJournalBranchFilter(db, forcedBranchId, params.length + 1);
+        if (branchClause.sql) {
+          branchFilter = branchClause.sql;
+          params.push(...branchClause.params);
+        }
+      }
+
       let sums = journalFilteredSumSql();
       if (hasPeriod) {
         closeJoin = journalThroughEndJoinSql({
           alias: 'je_close',
           endDateParam: '$3',
+          extraAnd: branchFilter.replace(/\bje\./g, 'je_close.'),
         });
         sums = journalFilteredSumSql({ periodAlias: 'je', closeAlias: 'je_close' });
       }
@@ -1111,7 +1338,7 @@ module.exports = function(broadcastTable) {
           ${sums.currentBalance}
         FROM chart_of_accounts coa
         LEFT JOIN journal_entry_lines jel ON jel.account_id = coa.id
-        LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = true ${dateFilter}
+        LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = true ${dateFilter} ${branchFilter}
         ${closeJoin}
         WHERE coa.id = $1
         GROUP BY coa.id

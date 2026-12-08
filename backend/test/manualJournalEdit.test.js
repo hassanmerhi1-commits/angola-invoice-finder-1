@@ -32,7 +32,7 @@ describe('manual journal edit', () => {
   it('replaces lines and date on a typed journal and moves the account balances', async () => {
     await harness.withClient(async (client) => {
       const beforeCash = await balanceOf(client, '451');
-      const beforeIncome = await balanceOf(client, '613');
+      const beforeIncome = await balanceOf(client, '61310001');
 
       const created = await createJournalEntry(client, {
         description: 'Ajuste de caixa',
@@ -41,7 +41,7 @@ describe('manual journal edit', () => {
         entryDate: '2026-10-20',
         lines: [
           { accountCode: '451', description: 'Ajuste de caixa', debit: 100, credit: 0 },
-          { accountCode: '613', description: 'Ajuste de caixa', debit: 0, credit: 100 },
+          { accountCode: '61310001', description: 'Ajuste de caixa', debit: 0, credit: 100 },
         ],
       });
 
@@ -50,7 +50,7 @@ describe('manual journal edit', () => {
         entryDate: '2026-10-21',
         lines: [
           { accountCode: '451', description: 'Ajuste corrigido', debit: 40, credit: 0 },
-          { accountCode: '613', description: 'Ajuste corrigido', debit: 0, credit: 40 },
+          { accountCode: '61310001', description: 'Ajuste corrigido', debit: 0, credit: 40 },
         ],
       });
 
@@ -77,11 +77,11 @@ describe('manual journal edit', () => {
       assert.equal(lines.rows.length, 2);
       assert.equal(lines.rows[0].code, '451');
       assert.equal(Number(lines.rows[0].debit), 40);
-      assert.equal(lines.rows[1].code, '613');
+      assert.equal(lines.rows[1].code, '61310001');
       assert.equal(Number(lines.rows[1].credit), 40);
 
       assert.equal(await balanceOf(client, '451'), beforeCash + 40);
-      assert.equal(await balanceOf(client, '613'), beforeIncome - 40);
+      assert.equal(await balanceOf(client, '61310001'), beforeIncome - 40);
     });
   });
 
@@ -94,7 +94,7 @@ describe('manual journal edit', () => {
         entryDate: '2026-10-20',
         lines: [
           { accountCode: '451', description: 'Venda', debit: 10, credit: 0 },
-          { accountCode: '613', description: 'Venda', debit: 0, credit: 10 },
+          { accountCode: '61310001', description: 'Venda', debit: 0, credit: 10 },
         ],
       });
       await assert.rejects(
@@ -103,7 +103,7 @@ describe('manual journal edit', () => {
           entryDate: '2026-10-20',
           lines: [
             { accountCode: '451', description: 'Venda alterada', debit: 5, credit: 0 },
-            { accountCode: '613', description: 'Venda alterada', debit: 0, credit: 5 },
+            { accountCode: '61310001', description: 'Venda alterada', debit: 0, credit: 5 },
           ],
         }),
         /Cannot edit/i,

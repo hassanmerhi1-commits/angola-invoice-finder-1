@@ -30,63 +30,70 @@ export function buildChildrenByParentId(accounts: Account[]): Map<string, Accoun
   return map;
 }
 
+/** Closest group by PGC code for a row whose parent_id is missing from the list. */
+function closestPrefixGroup(account: Account, accounts: Account[]): Account | null {
+  const code = String(account.code || '');
+  if (!code) return null;
+  let best: Account | null = null;
+  for (const cand of accounts) {
+    if (coaIdKey(cand.id) === coaIdKey(account.id)) continue;
+    const cCode = String(cand.code || '');
+    if (!cCode || code.length <= cCode.length || !code.startsWith(cCode)) continue;
+    // 4510 is the next cash number after 459, not a child of 451.
+    if (!cand.is_header && cCode.length > 2) continue;
+    if (!best || String(best.code || '').length < cCode.length) best = cand;
+  }
+  return best;
+}
+
 /**
  * Rolled balances for tree display: own postings + descendants.
- * Includes PGC code-prefix descendants when parent_id links are incomplete.
+ * Every account sits under exactly one parent (its parent_id, or the closest code-prefix group when
+ * that link is missing), so a balance is counted once at each level above it.
  * Computed once per accounts list — never per-row on click.
  */
 export function buildRolledBalanceById(accounts: Account[]): Map<string, number> {
   const byId = new Map(accounts.map((a) => [coaIdKey(a.id), a]));
-  const childrenByParent = buildChildrenByParentId(accounts);
-
-  // Prefix descendants for incomplete parent links — only for headers / short codes.
-  const prefixKids = new Map<string, Account[]>();
-  const prefixRoots = accounts.filter(
-    (a) => a.is_header || String(a.code || '').length <= 3 || (childrenByParent.get(coaIdKey(a.id))?.length ?? 0) > 0,
-  );
-  if (prefixRoots.length > 0) {
-    for (const other of accounts) {
-      const otherCode = String(other.code || '');
-      if (!otherCode) continue;
-      for (const acc of prefixRoots) {
-        if (coaIdKey(other.id) === coaIdKey(acc.id) || coaIdKey(other.parent_id) === coaIdKey(acc.id)) continue;
-        const code = String(acc.code || '');
-        if (otherCode.length > code.length && otherCode.startsWith(code)) {
-          if (!acc.is_header && code.length > 2) continue;
-          const list = prefixKids.get(coaIdKey(acc.id));
-          if (list) list.push(other);
-          else prefixKids.set(coaIdKey(acc.id), [other]);
-        }
-      }
+  const kidsByParent = new Map<string, Account[]>();
+  for (const a of accounts) {
+    const pid = coaIdKey(a.parent_id);
+    let parentKey = pid && pid !== coaIdKey(a.id) && byId.has(pid) ? pid : '';
+    if (!parentKey) {
+      const group = closestPrefixGroup(a, accounts);
+      parentKey = group ? coaIdKey(group.id) : '';
     }
+    if (!parentKey) continue;
+    const list = kidsByParent.get(parentKey);
+    if (list) list.push(a);
+    else kidsByParent.set(parentKey, [a]);
   }
 
   const memo = new Map<string, number>();
   const visiting = new Set<string>();
 
-  const roll = (id: string): number => {
-    if (memo.has(id)) return memo.get(id)!;
-    if (visiting.has(id)) return Number(byId.get(coaIdKey(id))?.current_balance) || 0;
-    visiting.add(id);
-    const acc = byId.get(coaIdKey(id));
-    if (!acc) {
-      visiting.delete(id);
-      return 0;
+  const roll = (key: string): number => {
+    if (memo.has(key)) return memo.get(key)!;
+    const acc = byId.get(key);
+    if (!acc) return 0;
+    const own = Number(acc.current_balance) || 0;
+    if (visiting.has(key)) return own;
+    visiting.add(key);
+    let sum = own;
+    for (const kid of kidsByParent.get(key) || []) {
+      sum += roll(coaIdKey(kid.id));
     }
-    let sum = Number(acc.current_balance) || 0;
-    const seen = new Set<string>();
-    for (const kid of [...(childrenByParent.get(coaIdKey(id)) || []), ...(prefixKids.get(coaIdKey(id)) || [])]) {
-      if (seen.has(kid.id)) continue;
-      seen.add(kid.id);
-      sum += roll(kid.id);
-    }
-    visiting.delete(id);
-    memo.set(id, sum);
+    visiting.delete(key);
+    memo.set(key, sum);
     return sum;
   };
 
-  for (const a of accounts) roll(a.id);
-  return memo;
+  const rolled = new Map<string, number>();
+  for (const a of accounts) {
+    const total = roll(coaIdKey(a.id));
+    rolled.set(a.id, total);
+    rolled.set(coaIdKey(a.id), total);
+  }
+  return rolled;
 }
 
 /**

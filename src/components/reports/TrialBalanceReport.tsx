@@ -84,9 +84,9 @@ function mapRowToAccountBalance(
   };
 }
 
+/** API rows hold each account's own lines only (no roll-up), so a header row is listed only for lines posted on it. */
 function rowHasActivity(row: TrialBalanceRow): boolean {
   return (
-    !row.is_header &&
     (Math.abs(Number(row.opening_balance)) > 0.005 ||
       Number(row.total_debits) > 0 ||
       Number(row.total_credits) > 0 ||

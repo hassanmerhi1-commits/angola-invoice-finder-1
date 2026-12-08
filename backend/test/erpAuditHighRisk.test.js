@@ -111,7 +111,7 @@ async function snapshot(client, productId, branchId, documentIds = []) {
      FROM journal_entry_lines jel
      JOIN chart_of_accounts coa ON coa.id = jel.account_id
      JOIN journal_entries je ON je.id = jel.journal_entry_id
-     WHERE TRIM(coa.code) = '212'
+     WHERE TRIM(coa.code) LIKE '212%'
        ${ids.length ? `AND CAST(je.reference_id AS TEXT) IN (${ids.map((_, i) => `$${i + 1}`).join(', ')})` : ''}`,
     ids,
   );
@@ -460,7 +460,7 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
   });
 
   async function resetSalesAccount(client) {
-    await client.query(`UPDATE chart_of_accounts SET opening_balance = 100, current_balance = 0 WHERE code = '613'`);
+    await client.query(`UPDATE chart_of_accounts SET opening_balance = 100, current_balance = 0 WHERE code = '61310001'`);
     await client.query(`UPDATE chart_of_accounts SET opening_balance = 0, current_balance = 0 WHERE code = '451'`);
     await client.query(
       `DELETE FROM journal_entry_lines WHERE journal_entry_id IN (
@@ -480,12 +480,12 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
         entryDate: '2026-03-15',
         lines: [
           { accountCode: '451', debit: 50, credit: 0 },
-          { accountCode: '613', debit: 0, credit: 50 },
+          { accountCode: '61310001', debit: 0, credit: 50 },
         ],
       });
 
       const rows = await queryTrialBalance(client, '2026-03-01', '2026-03-31');
-      const sales = rows.find((r) => String(r.code) === '613');
+      const sales = rows.find((r) => String(r.code) === '61310001');
       assert.ok(sales);
       assert.equal(Number(sales.opening_balance), 100);
       assert.equal(Number(sales.total_credits), 50, 'period credits only');
@@ -512,7 +512,7 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
         entryDate: '2026-01-15',
         lines: [
           { accountCode: '451', debit: 80, credit: 0 },
-          { accountCode: '613', debit: 0, credit: 80 },
+          { accountCode: '61310001', debit: 0, credit: 80 },
         ],
       });
       await createJournalEntry(client, {
@@ -522,12 +522,12 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
         entryDate: '2026-03-15',
         lines: [
           { accountCode: '451', debit: 50, credit: 0 },
-          { accountCode: '613', debit: 0, credit: 50 },
+          { accountCode: '61310001', debit: 0, credit: 50 },
         ],
       });
 
       const rows = await queryTrialBalance(client, '2026-03-01', '2026-03-31');
-      const sales = rows.find((r) => String(r.code) === '613');
+      const sales = rows.find((r) => String(r.code) === '61310001');
       assert.ok(sales);
 
       // Independent expected:
@@ -660,7 +660,7 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
   it('date-filtered TB: debit-normal account closing uses opening + all journals through D', async () => {
     await harness.withClient(async (client) => {
       await client.query(`UPDATE chart_of_accounts SET opening_balance = 100, current_balance = 0 WHERE code = '451'`);
-      await client.query(`UPDATE chart_of_accounts SET opening_balance = 0, current_balance = 0 WHERE code = '613'`);
+      await client.query(`UPDATE chart_of_accounts SET opening_balance = 0, current_balance = 0 WHERE code = '61310001'`);
       await client.query(
         `DELETE FROM journal_entry_lines WHERE journal_entry_id IN (
            SELECT id FROM journal_entries WHERE reference_type = 'adjustment'
@@ -675,7 +675,7 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
         entryDate: '2026-01-15',
         lines: [
           { accountCode: '451', debit: 80, credit: 0 },
-          { accountCode: '613', debit: 0, credit: 80 },
+          { accountCode: '61310001', debit: 0, credit: 80 },
         ],
       });
       await createJournalEntry(client, {
@@ -685,7 +685,7 @@ describe('erp audit high-risk posting', { concurrency: 1 }, () => {
         entryDate: '2026-03-15',
         lines: [
           { accountCode: '451', debit: 50, credit: 0 },
-          { accountCode: '613', debit: 0, credit: 50 },
+          { accountCode: '61310001', debit: 0, credit: 50 },
         ],
       });
 

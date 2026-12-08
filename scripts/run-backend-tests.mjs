@@ -70,6 +70,7 @@ const testFiles = [
   'test/cityUiCache.test.js',
   'test/desktopShell.test.js',
   'test/agingAsOf.test.js',
+  'test/coaAuditFixes.test.js',
 ];
 
 function resolveElectronBinary() {

@@ -259,7 +259,7 @@ function JournalsTrialBalancePanel({ branchId }: { branchId?: string }) {
   const [endDate, setEndDate] = useState(() => localISODate());
   const { data, isLoading, error, refetch, totals } = useTrialBalance(startDate, endDate, branchId);
 
-  const rows = data.filter(r => !r.is_header && (Number(r.total_debits) > 0 || Number(r.total_credits) > 0));
+  const rows = data.filter(r => Number(r.total_debits) > 0 || Number(r.total_credits) > 0);
 
   return (
     <div className="flex flex-col h-full p-3 gap-2">
@@ -1334,6 +1334,7 @@ export default function Journals() {
           date: newEntryDate,
           description: entryTitle,
           journalLines: lines,
+          manualJournal: true,
         });
 
         if (response.error || (response.data && response.data.success === false)) {

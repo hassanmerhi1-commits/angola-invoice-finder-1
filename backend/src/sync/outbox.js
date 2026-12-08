@@ -358,8 +358,11 @@ async function enqueueJournalPosted(client, entryId, branchId) {
   const entryRes = await q(`SELECT * FROM journal_entries WHERE id = $1`, [entryId]);
   if (!entryRes.rows.length) return null;
   const linesRes = await q(
-    `SELECT jel.*, coa.code AS account_code FROM journal_entry_lines jel
+    `SELECT jel.*, coa.code AS account_code, coa.name AS account_name,
+            coa.account_type, coa.account_nature, parent.code AS account_parent_code
+     FROM journal_entry_lines jel
      LEFT JOIN chart_of_accounts coa ON jel.account_id = coa.id
+     LEFT JOIN chart_of_accounts parent ON parent.id = coa.parent_id
      WHERE jel.journal_entry_id = $1`,
     [entryId]
   );

@@ -62,6 +62,9 @@ export interface BalanceSheetAccountRow {
   is_header: boolean;
   current_balance: number;
   previous_balance: number;
+  /** Closing at 31 December before each column's date (older servers omit it). */
+  year_open_balance?: number;
+  previous_year_open_balance?: number;
 }
 
 export interface JournalEntry {

@@ -64,7 +64,7 @@ async function debit212(client, documentIds) {
      FROM journal_entry_lines jel
      JOIN chart_of_accounts coa ON coa.id = jel.account_id
      JOIN journal_entries je ON je.id = jel.journal_entry_id
-     WHERE TRIM(coa.code) = '212'
+     WHERE TRIM(coa.code) LIKE '212%'
        AND CAST(je.reference_id AS TEXT) IN (${ids.map((_, i) => `$${i + 1}`).join(', ')})`,
     ids,
   );

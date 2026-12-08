@@ -442,6 +442,7 @@ async function processTransactionBody(client, body) {
           branchId,
           createdBy: userId,
           entryDate: date,
+          rejectHeaderAccounts: body.manualJournal === true,
           lines: postingLines.map(l => ({
             accountCode: l.accountCode,
             description: l.description || l.note || description,

@@ -75,7 +75,6 @@ export function sumByTypeExcludingPrefixes(
   prefixes: string[],
 ): number {
   return rows.reduce((sum, row) => {
-    if (row.is_header) return sum;
     if (String(row.account_type || '').toLowerCase() !== accountType) return sum;
     const code = String(row.code || '').trim();
     if (!code) return sum;

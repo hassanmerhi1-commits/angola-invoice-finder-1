@@ -16,6 +16,7 @@ import { useBalanceSheet } from '@/hooks/useChartOfAccounts';
 import type { AccountType, BalanceSheetAccountRow } from '@/types/accounting';
 import { buildLineItemsTableHtml, exportReportExcel, printReport, saveReportPdf } from '@/lib/reportExport';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
+import { balanceSheetResults, sectionValue, sumSection } from '@/lib/reports/balanceSheet';
 
 function previousYearDate(isoDate: string): string {
   const d = new Date(isoDate + 'T12:00:00');
@@ -24,16 +25,11 @@ function previousYearDate(isoDate: string): string {
 }
 
 function hasBalance(row: BalanceSheetAccountRow): boolean {
-  return (
-    !row.is_header &&
-    (Math.abs(row.current_balance) > 0.005 || Math.abs(row.previous_balance) > 0.005)
-  );
+  return Math.abs(row.current_balance) > 0.005 || Math.abs(row.previous_balance) > 0.005;
 }
 
 function sumType(rows: BalanceSheetAccountRow[], type: AccountType, field: 'current_balance' | 'previous_balance') {
-  return rows
-    .filter((r) => !r.is_header && r.account_type === type)
-    .reduce((acc, r) => acc + (Number(r[field]) || 0), 0);
+  return sumSection(rows, type, field);
 }
 
 interface BalanceItem {
@@ -58,8 +54,8 @@ function appendAccounts(
     items.push({
       code: row.code,
       description: resolveAccountDisplayName({ code: row.code, name: row.name }, language, t),
-      currentPeriod: row.current_balance,
-      previousPeriod: row.previous_balance,
+      currentPeriod: sectionValue(row, 'current_balance'),
+      previousPeriod: sectionValue(row, 'previous_balance'),
       indent: Math.min(3, Math.max(1, row.level || 1)),
     });
   }
@@ -77,8 +73,12 @@ export default function BalanceSheetReport() {
   const { rows, isLoading, error, refetch } = useBalanceSheet(reportDate, previousAsOf, apiBranchId || undefined);
 
   const { assets, liabilitiesAndEquity, metrics, hasData } = useMemo(() => {
-    const netResultCurrent = sumType(rows, 'revenue', 'current_balance') - sumType(rows, 'expense', 'current_balance');
-    const netResultPrevious = sumType(rows, 'revenue', 'previous_balance') - sumType(rows, 'expense', 'previous_balance');
+    const {
+      netCurrent: netResultCurrent,
+      netPrevious: netResultPrevious,
+      retainedCurrent,
+      retainedPrevious,
+    } = balanceSheetResults(rows);
 
     const assetItems: BalanceItem[] = [
       { code: '', description: t.balanceSheetUi.assetsHeader, currentPeriod: 0, previousPeriod: 0, isHeader: true },
@@ -105,6 +105,15 @@ export default function BalanceSheetReport() {
       { code: '', description: t.balanceSheetUi.equity, currentPeriod: 0, previousPeriod: 0, isSubtotal: true },
     ];
     appendAccounts(leItems, rows, (r) => r.account_type === 'equity', language, t);
+    if (Math.abs(retainedCurrent) > 0.005 || Math.abs(retainedPrevious) > 0.005) {
+      leItems.push({
+        code: '81',
+        description: t.balanceSheetUi.retainedEarnings,
+        currentPeriod: retainedCurrent,
+        previousPeriod: retainedPrevious,
+        indent: 1,
+      });
+    }
     if (Math.abs(netResultCurrent) > 0.005 || Math.abs(netResultPrevious) > 0.005) {
       leItems.push({
         code: '88',
@@ -114,8 +123,8 @@ export default function BalanceSheetReport() {
         indent: 1,
       });
     }
-    const totalEquityCurrent = sumType(rows, 'equity', 'current_balance') + netResultCurrent;
-    const totalEquityPrevious = sumType(rows, 'equity', 'previous_balance') + netResultPrevious;
+    const totalEquityCurrent = sumType(rows, 'equity', 'current_balance') + retainedCurrent + netResultCurrent;
+    const totalEquityPrevious = sumType(rows, 'equity', 'previous_balance') + retainedPrevious + netResultPrevious;
     leItems.push({
       code: '',
       description: t.balanceSheetUi.totalEquity,
@@ -149,10 +158,10 @@ export default function BalanceSheetReport() {
     });
 
     const currentAssetRows = rows.filter(
-      (r) => !r.is_header && r.account_type === 'asset' && /^[234](\.|$)/.test(r.code),
+      (r) => r.account_type === 'asset' && /^[234]/.test(r.code),
     );
-    const totalCurrentAssets = currentAssetRows.reduce((s, r) => s + r.current_balance, 0);
-    const totalPreviousCurrentAssets = currentAssetRows.reduce((s, r) => s + r.previous_balance, 0);
+    const totalCurrentAssets = currentAssetRows.reduce((s, r) => s + sectionValue(r, 'current_balance'), 0);
+    const totalPreviousCurrentAssets = currentAssetRows.reduce((s, r) => s + sectionValue(r, 'previous_balance'), 0);
 
     return {
       hasData:

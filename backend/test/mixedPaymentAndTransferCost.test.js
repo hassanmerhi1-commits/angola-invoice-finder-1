@@ -141,7 +141,7 @@ describe('mixed payment and transfer cost', { concurrency: 1 }, () => {
     assert.equal(debits.length, 2);
     const byCode = new Map(debits.map((row) => [row.code, Number(row.debit_amount)]));
     assert.equal(byCode.get(caixaCode), 50);
-    assert.equal(byCode.get('431'), 50);
+    assert.equal(byCode.get('43100000'), 50);
 
     const caixa = await harness.db.query('SELECT current_balance FROM caixas WHERE id = $1', [caixaId]);
     const session = await harness.db.query(
@@ -168,7 +168,7 @@ describe('mixed payment and transfer cost', { concurrency: 1 }, () => {
     const credits = voidLines.rows.filter((row) => Number(row.credit_amount) > 0);
     const creditByCode = new Map(credits.map((row) => [row.code, Number(row.credit_amount)]));
     assert.equal(creditByCode.get(caixaCode), 50);
-    assert.equal(creditByCode.get('431'), 50);
+    assert.equal(creditByCode.get('43100000'), 50);
 
     const caixaAfter = await harness.db.query('SELECT current_balance FROM caixas WHERE id = $1', [caixaId]);
     const sessionAfter = await harness.db.query(
@@ -285,13 +285,13 @@ describe('mixed payment and transfer cost', { concurrency: 1 }, () => {
     const firstId = first.id;
     const firstCredits = await noteCredits(firstId);
     assert.equal(firstCredits.get(caixaCode), 50);
-    assert.equal(firstCredits.has('431'), false);
+    assert.equal(firstCredits.has('43100000'), false);
 
     const second = await issueNote();
     const secondId = second.id;
     const secondCredits = await noteCredits(secondId);
     assert.equal(secondCredits.has(caixaCode), false);
-    assert.equal(secondCredits.get('431'), 50);
+    assert.equal(secondCredits.get('43100000'), 50);
 
     const session = await harness.db.query('SELECT total_out FROM caixa_sessions WHERE id = $1', [sessionId]);
     assert.equal(Number(session.rows[0].total_out), 50);

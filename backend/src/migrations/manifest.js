@@ -93,6 +93,7 @@ const MIGRATION_FILES = [
   '087_sale_caixa_and_product_codes.sql',
   '088_sale_payments_and_transfer_unit_cost.sql',
   '089_supplier_returns.sql',
+  '090_coa_opening_balance_sign.sql',
 ];
 
 /** PostgreSQL errors that mean "already applied" — safe to skip. */
