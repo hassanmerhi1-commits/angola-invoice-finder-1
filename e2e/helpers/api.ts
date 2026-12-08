@@ -111,7 +111,7 @@ export async function seedProduct(
     data: {
       name,
       sku,
-      barcode: `5601${sku.replace(/\D/g, '').slice(-8).padStart(8, '0')}`,
+      barcode: `5601${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`,
       category: 'GERAL',
       price,
       cost,
@@ -122,7 +122,7 @@ export async function seedProduct(
       isActive: true,
     },
   });
-  expect(productRes.ok()).toBeTruthy();
+  expect(productRes.ok(), `POST /api/products ${productRes.status()}: ${await productRes.text()}`).toBeTruthy();
   const product = await productRes.json();
 
   if (stock > 0) {

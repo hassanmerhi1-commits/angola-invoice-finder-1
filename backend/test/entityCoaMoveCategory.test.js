@@ -119,13 +119,19 @@ describe('supplier COA category move', () => {
   });
 
   it('moves a cash leaf under a cash category with an 8-digit leaf code', async () => {
-    const suffix = randomUUID().replace(/-/g, '').slice(0, 8);
     const parent45 = randomUUID();
     const catId = randomUUID();
     const leafId = randomUUID();
-    const leafCode = `45${suffix.replace(/\D/g, '').slice(0, 2) || '88'}`;
+    const unusedCode = async (client, candidates) => {
+      for (const code of candidates) {
+        const hit = await client.query('SELECT 1 FROM chart_of_accounts WHERE code = $1 LIMIT 1', [code]);
+        if (!hit.rows.length) return code;
+      }
+      throw new Error('no free test account code');
+    };
 
     await harness.withClient(async (client) => {
+      const leafCode = await unusedCode(client, Array.from({ length: 10 }, (_, i) => `458${9 - i}`));
       const existing45 = await client.query(`SELECT id FROM chart_of_accounts WHERE code = '45' LIMIT 1`);
       const id45 = existing45.rows[0]?.id || parent45;
       if (!existing45.rows[0]) {
@@ -136,7 +142,7 @@ describe('supplier COA category move', () => {
           [id45],
         );
       }
-      const catCode = `459${suffix.slice(0, 1)}`;
+      const catCode = await unusedCode(client, Array.from({ length: 10 }, (_, i) => `459${9 - i}`));
       await client.query(
         `INSERT INTO chart_of_accounts
          (id, code, name, account_type, account_nature, parent_id, level, is_header, is_active)
