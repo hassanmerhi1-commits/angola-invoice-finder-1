@@ -1173,6 +1173,57 @@ async function ensureCreditNoteRestoreStockColumn(db) {
   }
 }
 
+/** Mixed tenders and the cost frozen on a transfer line (migration 088). */
+async function ensureSalePaymentsAndTransferCost(db) {
+  if (db.engine === 'postgres') {
+    try {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS sale_payments (
+          id UUID PRIMARY KEY,
+          sale_id UUID NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+          method VARCHAR(32) NOT NULL,
+          amount DECIMAL(15, 2) NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await db.query('CREATE INDEX IF NOT EXISTS idx_sale_payments_sale_id ON sale_payments(sale_id)');
+      await db.query('ALTER TABLE stock_transfer_items ADD COLUMN IF NOT EXISTS unit_cost DECIMAL(15, 4)');
+      await db.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS caixa_id UUID');
+      await db.query('ALTER TABLE sales ADD COLUMN IF NOT EXISTS caixa_session_id UUID');
+    } catch (err) {
+      console.warn('[SCHEMA] sale payments / transfer cost:', err.message);
+    }
+    return;
+  }
+  if (!db.sqlite) return;
+  try {
+    db.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS sale_payments (
+        id TEXT PRIMARY KEY,
+        sale_id TEXT NOT NULL,
+        method TEXT NOT NULL,
+        amount REAL NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_sale_payments_sale_id ON sale_payments(sale_id);
+    `);
+  } catch (err) {
+    console.warn('[SCHEMA] sale_payments:', err.message);
+  }
+  const addColumn = (table, column, ddl) => {
+    try {
+      const cols = db.sqlite.pragma(`table_info(${table})`);
+      if (!Array.isArray(cols) || !cols.length || cols.some((c) => c.name === column)) return;
+      db.sqlite.exec(ddl);
+    } catch (err) {
+      console.warn(`[SCHEMA] ${table}.${column}:`, err.message);
+    }
+  };
+  addColumn('stock_transfer_items', 'unit_cost', 'ALTER TABLE stock_transfer_items ADD COLUMN unit_cost REAL');
+  addColumn('sales', 'caixa_id', 'ALTER TABLE sales ADD COLUMN caixa_id TEXT');
+  addColumn('sales', 'caixa_session_id', 'ALTER TABLE sales ADD COLUMN caixa_session_id TEXT');
+}
+
 const SQLITE_CRITICAL_ALTERS = [
   "ALTER TABLE sales ADD COLUMN fiscal_status TEXT DEFAULT 'issued'",
   "ALTER TABLE sales ADD COLUMN invoice_type TEXT NOT NULL DEFAULT 'FT'",
@@ -1571,6 +1622,7 @@ async function ensurePhaseSchema(db) {
       console.warn('[SCHEMA] caixa COA sync:', e.message);
     }
     await repairCreditNoteCaixaGlAccounts(db);
+    await ensureSalePaymentsAndTransferCost(db);
     await ensureDefaultCategories(db);
     try {
       const { repairShiftedPurchaseJournalDates } = require('./purchaseInvoicePosting');
@@ -1650,6 +1702,7 @@ async function ensurePhaseSchema(db) {
       console.log(`[SCHEMA] Created ${caixaEnsure.created} branch caixa account(s)`);
     }
     await repairCreditNoteCaixaGlAccounts(db);
+    await ensureSalePaymentsAndTransferCost(db);
     await ensureDefaultCategories(db);
     console.log('[SCHEMA] SQLite phase column patches applied');
   }
@@ -1679,5 +1732,6 @@ module.exports = {
   ensureAttachmentsNotificationsTables,
   ensureMfaSalesOrdersWarehousesWebhooks,
   ensureStockTransferWarehouseColumns,
+  ensureSalePaymentsAndTransferCost,
   ensureAuditLogActions,
 };

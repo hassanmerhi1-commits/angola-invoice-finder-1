@@ -27,6 +27,52 @@ function isPaymentMethodConstraintError(err) {
   return /sales_payment_method_check|payment_method_check|violates check constraint.*payment_method/i.test(msg);
 }
 
+async function attachSalePayments(database, sales) {
+  if (!sales?.length) return;
+  const ids = sales.map((sale) => sale.id).filter(Boolean);
+  if (!ids.length) return;
+  let rows = [];
+  try {
+    if (database.engine === 'postgres') {
+      const result = await database.query(
+        `SELECT sale_id, method, amount
+         FROM sale_payments
+         WHERE sale_id = ANY($1::uuid[])
+         ORDER BY created_at ASC, id ASC`,
+        [ids.map(String)],
+      );
+      rows = result.rows || [];
+    } else {
+      const result = await database.query(
+        `SELECT sale_id, method, amount
+         FROM sale_payments
+         WHERE sale_id IN (${ids.map((_, i) => `$${i + 1}`).join(', ')})
+         ORDER BY created_at ASC, id ASC`,
+        ids,
+      );
+      rows = result.rows || [];
+    }
+  } catch (err) {
+    if (/no such table|does not exist|42P01/i.test(String(err.message || ''))) {
+      for (const sale of sales) sale.payments = [];
+      return;
+    }
+    throw err;
+  }
+  const bySale = new Map();
+  for (const row of rows) {
+    const key = String(row.sale_id);
+    if (!bySale.has(key)) bySale.set(key, []);
+    bySale.get(key).push({
+      method: String(row.method || '').trim().toLowerCase(),
+      amount: Number(row.amount) || 0,
+    });
+  }
+  for (const sale of sales) {
+    sale.payments = bySale.get(String(sale.id)) || [];
+  }
+}
+
 /** ALTER TABLE sales locks every till; do it once per process, not per credit sale. */
 let creditSchemaReady = null;
 function ensureCreditSaleSchemaOnce() {
@@ -242,6 +288,9 @@ module.exports = function(broadcastTable) {
           sale.items_count = 0;
         }
       }
+      if (sales.length > 0) {
+        await attachSalePayments(db, sales);
+      }
       sales.sort((a, b) => {
         const tb = new Date(b.created_at || b.createdAt || 0).getTime();
         const ta = new Date(a.created_at || a.createdAt || 0).getTime();
@@ -273,6 +322,22 @@ module.exports = function(broadcastTable) {
         + `used=${String(writeBranchId).slice(0, 8)}`,
       );
       req.body.branchId = writeBranchId;
+    }
+    if (req.body) {
+      if (req.body.caixaId == null && req.body.caixa_id != null) req.body.caixaId = req.body.caixa_id;
+      if (req.body.caixaSessionId == null && req.body.caixa_session_id != null) {
+        req.body.caixaSessionId = req.body.caixa_session_id;
+      }
+    }
+    if (req.body && req.branchScope?.forceBranchId && Array.isArray(req.body.items)) {
+      const lockedBranch = req.branchScope.forceBranchId;
+      for (const item of req.body.items) {
+        if (!item || typeof item !== 'object') continue;
+        item.warehouseId = lockedBranch;
+        item.warehouse_id = lockedBranch;
+        item.branchId = lockedBranch;
+        item.branch_id = lockedBranch;
+      }
     }
     let client = await db.pool.connect();
     const { trackFirstSqlError } = require('../lib/trackFirstSqlError');
@@ -336,6 +401,41 @@ module.exports = function(broadcastTable) {
           });
         } catch (error) {
           try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+          if (error?.code === 'SALE_CLIENT_REQUEST_CONFLICT') {
+            const clientReqId = req.body?.clientRequestId
+              || req.body?.client_request_id
+              || req.body?.idempotencyKey
+              || null;
+            if (clientReqId) {
+              const existing = await client.query(
+                'SELECT * FROM sales WHERE client_request_id = $1 LIMIT 1',
+                [clientReqId],
+              );
+              const row = existing.rows[0];
+              if (row) {
+                await attachSalePayments(db, [row]);
+                const saftHash = row.saft_hash || null;
+                return res.status(201).json({
+                  id: row.id,
+                  invoice_number: row.invoice_number,
+                  invoice_type: row.invoice_type,
+                  total: parseFloat(row.total),
+                  status: row.status,
+                  payment_method: row.payment_method,
+                  amount_paid: row.amount_paid,
+                  change: row.change,
+                  payments: row.payments || [],
+                  created_at: row.created_at,
+                  saft_hash: saftHash,
+                  saftHash,
+                  atcud: row.atcud || '0',
+                  duplicate: true,
+                  items: req.body.items,
+                  unsigned: !isRealSaftHash(saftHash),
+                });
+              }
+            }
+          }
           if (attempt === 0 && isCredit && isPaymentMethodConstraintError(error)) {
             console.warn('[SALES] credit constraint hit — auto-repairing schema and retrying once');
             const repaired = await repairCreditPaymentSchema();
@@ -367,7 +467,10 @@ module.exports = function(broadcastTable) {
       const { isBranchCaixaMissingError, BRANCH_CAIXA_GL_MISSING } = require('../lib/resolveBranchCaixaGlAccount');
       const missingCaixa = isBranchCaixaMissingError(error) || isBranchCaixaMissingError({ message: errorMessage });
       const sequenceMissing = isSequenceUnavailableError(error) || isSequenceUnavailableError({ message: errorMessage });
-      const status = missingCaixa || sequenceMissing || /stock insuficiente/i.test(errorMessage)
+      const validationError = /Totais da venda não conferem|Quantidade inválida|Valor pago inferior|Pagamento misto/i.test(errorMessage);
+      const status = validationError
+        ? 400
+        : missingCaixa || sequenceMissing || /stock insuficiente/i.test(errorMessage)
         ? 409
         : isPaymentMethodConstraintError(error) || isPaymentMethodConstraintError(first)
           ? 503
@@ -606,6 +709,7 @@ module.exports = function(broadcastTable) {
         [sale.id],
       );
       sale.items = itemsResult.rows || [];
+      await attachSalePayments(db, [sale]);
       res.json(sale);
     } catch (error) {
       console.error('[SALES get]', error);

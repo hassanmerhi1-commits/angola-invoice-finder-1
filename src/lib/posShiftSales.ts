@@ -172,6 +172,58 @@ export function normalizePosPaymentMethod(raw: string | undefined | null): strin
   return k;
 }
 
+function roundShiftMoney(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Drawer buckets for one sale.
+ * A mixed sale with 2+ payment lines is split by method. Change comes off the cash
+ * part only — the server allows excess only up to the cash tender.
+ * A mixed sale with no breakdown stays entirely under "mixed" (older rows).
+ */
+export function shiftPaymentAllocations(sale: Sale): { method: string; amount: number }[] {
+  const header = normalizePosPaymentMethod(sale.paymentMethod);
+  const parts = (sale.payments || [])
+    .map((p) => ({
+      method: normalizePosPaymentMethod(p.method),
+      amount: roundShiftMoney(p.amount),
+    }))
+    .filter((p) => p.amount > 0 && p.method !== 'credit');
+
+  if (header !== 'mixed' || parts.length < 2) {
+    return [{ method: header, amount: roundShiftMoney(sale.total) }];
+  }
+
+  const grouped = new Map<string, number>();
+  for (const part of parts) {
+    grouped.set(part.method, roundShiftMoney((grouped.get(part.method) || 0) + part.amount));
+  }
+  const paid = roundShiftMoney([...grouped.values()].reduce((sum, amount) => sum + amount, 0));
+  const total = roundShiftMoney(sale.total);
+  const storedChange = roundShiftMoney(Math.max(0, Number(sale.change) || 0));
+  const derivedChange = roundShiftMoney(Math.max(0, paid - total));
+  const change = storedChange > 0 ? storedChange : derivedChange;
+  const cash = grouped.get('cash') || 0;
+  if (cash > 0) {
+    grouped.set('cash', roundShiftMoney(Math.max(0, cash - change)));
+  }
+  return [...grouped.entries()]
+    .filter(([, amount]) => amount > 0)
+    .map(([method, amount]) => ({ method, amount }));
+}
+
+/** Cash left in the drawer. Mixed tenders contribute the cash part after change. */
+export function cashKeptFromSale(sale: Sale): number {
+  return roundShiftMoney(
+    shiftPaymentAllocations(sale)
+      .filter((part) => part.method === 'cash')
+      .reduce((sum, part) => sum + part.amount, 0),
+  );
+}
+
 /**
  * When a cashier was forced to re-open after an update (without closing),
  * backdate the shift start to the first same-day sale so invoices reappear.
@@ -256,12 +308,20 @@ function isProvisionalShiftSale(sale: Sale): boolean {
   return sale.pendingSync === true || inv.startsWith('OFF-') || inv.startsWith('LOCAL-');
 }
 
+function withShiftPayments(preferred: Sale, other: Sale): Sale {
+  if (preferred.payments?.length) return preferred;
+  if (!other.payments?.length) return preferred;
+  const method = normalizePosPaymentMethod(preferred.paymentMethod || other.paymentMethod);
+  if (method !== 'mixed') return preferred;
+  return { ...preferred, payments: other.payments };
+}
+
 function preferShiftSale(current: Sale, incoming: Sale): Sale {
   const currentProv = isProvisionalShiftSale(current);
   const incomingProv = isProvisionalShiftSale(incoming);
-  if (currentProv !== incomingProv) return currentProv ? incoming : current;
-  if ((incoming.items?.length ?? 0) > (current.items?.length ?? 0)) return incoming;
-  return current;
+  if (currentProv !== incomingProv) return withShiftPayments(currentProv ? incoming : current, currentProv ? current : incoming);
+  if ((incoming.items?.length ?? 0) > (current.items?.length ?? 0)) return withShiftPayments(incoming, current);
+  return withShiftPayments(current, incoming);
 }
 
 export function dedupeShiftSales(rows: Sale[]): Sale[] {

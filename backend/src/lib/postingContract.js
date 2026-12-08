@@ -54,6 +54,38 @@ function buildPaymentJournalLines({ paymentType, amount, cashAccountCode, entity
   ];
 }
 
+/**
+ * Inter-branch receipt. null = caller keeps the legacy 261/261 pair.
+ * [] = both sides are the same account, so the journal would net to zero.
+ */
+function buildTransferReceiveJournalLines({
+  originAccount,
+  destinationAccount,
+  amount,
+  fromName,
+  toName,
+} = {}) {
+  const value = roundMoney(amount);
+  const origin = String(originAccount || '').trim();
+  const destination = String(destinationAccount || '').trim();
+  if (!(value > 0) || !origin || !destination) return null;
+  if (origin === destination) return [];
+  return [
+    {
+      accountCode: destination,
+      description: `Entrada ${toName || ''}`.trim(),
+      debit: value,
+      credit: 0,
+    },
+    {
+      accountCode: origin,
+      description: `Saída ${fromName || ''}`.trim(),
+      debit: 0,
+      credit: value,
+    },
+  ];
+}
+
 function buildStockAdjustmentJournalLines(direction, referenceType, totalValue, docLabel, freightOpts = {}) {
   const amount = roundMoney(totalValue);
   if (amount <= 0) return [];
@@ -81,11 +113,9 @@ function buildStockAdjustmentJournalLines(direction, referenceType, totalValue, 
       }
       creditAccount = supplierAccountCode;
       creditDesc = 'Fornecedores (entrada directa — preferir FC)';
-    } else if (ref === 'transfer' || ref === 'transfer_in') {
-      return [
-        { accountCode: ACCOUNTS.INVENTORY_STOCK, description: `Entrada ${docLabel}`, debit: amount, credit: 0 },
-        { accountCode: ACCOUNTS.INVENTORY_STOCK, description: `Saída interna ${docLabel}`, debit: 0, credit: amount },
-      ];
+    } else if (ref === 'transfer' || ref === 'transfer_in' || ref === 'transfer_out') {
+      // Parent transfer already posts. A second 261/261 pair nets to zero.
+      return [];
     } else if (ref === 'correction') {
       creditDesc = 'Correção inventário';
     }
@@ -136,4 +166,5 @@ module.exports = {
   standaloneStockNeedsJournal,
   buildPaymentJournalLines,
   buildStockAdjustmentJournalLines,
+  buildTransferReceiveJournalLines,
 };

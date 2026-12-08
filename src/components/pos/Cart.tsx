@@ -9,6 +9,18 @@ import { useTranslation } from '@/i18n';
 import { Minus, Plus, Trash2, ShoppingCart } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
+function roundMoney(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function roundQty(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 1000) / 1000;
+}
+
 interface CartProps {
   items: CartItem[];
   subtotal: number;
@@ -30,9 +42,9 @@ function getLineAmounts(item: CartItem) {
   const unitExVat = item.product.price;
   const taxRate = item.product.taxRate || 0;
   const unitIncVat = unitExVat * (1 + taxRate / 100);
-  const lineExVat = item.subtotal;
-  const lineTax = lineExVat * (taxRate / 100);
-  const lineIncVat = lineExVat + lineTax;
+  const lineExVat = roundMoney(item.subtotal);
+  const lineTax = roundMoney(lineExVat * (taxRate / 100));
+  const lineIncVat = roundMoney(lineExVat + lineTax);
   return { unitExVat, taxRate, unitIncVat, lineExVat, lineTax, lineIncVat };
 }
 
@@ -144,16 +156,15 @@ function CartLineList({
                     variant="outline"
                     size="icon"
                     className={cn(compact ? 'h-7 w-7' : 'h-8 w-8')}
-                    onClick={() => onUpdateQuantity(item.product.id, item.quantity - 1)}
+                    onClick={() => onUpdateQuantity(item.product.id, roundQty(item.quantity - 1))}
                   >
                     <Minus className="w-3 h-3" />
                   </Button>
                   <NumericInput
-                    integer
+                    integer={false}
                     min={0}
-                    max={item.product.stock}
                     value={item.quantity}
-                    onValueChange={(qty) => onUpdateQuantity(item.product.id, qty)}
+                    onValueChange={(qty) => onUpdateQuantity(item.product.id, roundQty(qty))}
                     data-cart-qty={item.product.id}
                     className={cn(
                       'text-center tabular-nums',
@@ -171,8 +182,7 @@ function CartLineList({
                     variant="outline"
                     size="icon"
                     className={cn(compact ? 'h-7 w-7' : 'h-8 w-8')}
-                    onClick={() => onUpdateQuantity(item.product.id, item.quantity + 1)}
-                    disabled={item.quantity >= item.product.stock}
+                    onClick={() => onUpdateQuantity(item.product.id, roundQty(item.quantity + 1))}
                   >
                     <Plus className="w-3 h-3" />
                   </Button>

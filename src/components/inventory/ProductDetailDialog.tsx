@@ -264,11 +264,10 @@ export function ProductDetailDialog({
         const res = await api.products.get(product.id);
         if (!cancelled && !forceCloseRef.current && res.data) {
           const mapped = mapApiProductRow(res.data as Record<string, unknown>);
-          // Stay on the warehouse the user is browsing — do not jump to the row's home branch
-          // (e.g. opening a catalog/sibling id while Inventory filter is SOYO 01).
-          if (scopeBranchId) {
-            mapped.branchId = scopeBranchId;
-            if (product.stock != null) mapped.stock = Number(product.stock) || 0;
+          // Stock on screen follows the warehouse being viewed. The row's branchId stays put
+          // so a name edit cannot move a catalog or sibling product into this branch.
+          if (scopeBranchId && product.stock != null) {
+            mapped.stock = Number(product.stock) || 0;
           }
           setLoadedProduct(mapped);
           onProductLoaded?.(mapped);
@@ -374,10 +373,8 @@ export function ProductDetailDialog({
         cost: src.cost,
         avgCost: src.avgCost || src.cost,
         lastCost: src.lastCost || src.cost,
-        // When opened from a filial inventory view, keep the warehouse qty + branch from the
-        // grid row (scopeBranchId). GET /products/:id can return another branch's master row.
         stock: src.stock,
-        branchId: scopeBranchId || src.branchId,
+        branchId: src.branchId || '',
         isActive: src.isActive,
         barcode: src.barcode || '',
         barcodes: src.barcode
@@ -616,11 +613,17 @@ export function ProductDetailDialog({
 
   const updatePriceFromIVA = (newPriceIVA: number) => {
     setFormDirty(true);
-    setFormData((prev) => ({
-      ...prev,
-      priceIVA: newPriceIVA,
-      price: +(newPriceIVA / (1 + (prev.iva ?? 0) / 100)).toFixed(2),
-    }));
+    setFormData((prev) => {
+      const price = +(newPriceIVA / (1 + (prev.iva ?? 0) / 100)).toFixed(2);
+      const next: typeof prev = { ...prev, priceIVA: newPriceIVA, price };
+      ([2, 3, 4] as const).forEach((lvl) => {
+        const pct = tierPct[lvl];
+        if (pct != null) {
+          (next as any)[`price${lvl}`] = +(price * (1 + pct / 100)).toFixed(2);
+        }
+      });
+      return next;
+    });
   };
 
   const updateIVA = (newIVA: number) => {
@@ -732,12 +735,17 @@ export function ProductDetailDialog({
       return;
     }
 
+    const willCreate = asNew || saveAsNew || !product?.id;
     const resolvedBranchId = (() => {
-      if (!effectiveProduct && scopeBranchId) return scopeBranchId;
-      if (currentBranch && !currentBranch.isMain) return currentBranch.id;
-      if (formData.branchId && formData.branchId !== 'all') return formData.branchId;
-      const main = branches.find((b) => b.isMain) ?? branches[0];
-      return main?.id || scopeBranchId || '';
+      if (willCreate) {
+        if (scopeBranchId) return scopeBranchId;
+        if (currentBranch && !currentBranch.isMain) return currentBranch.id;
+        if (formData.branchId && formData.branchId !== 'all') return formData.branchId;
+        const main = branches.find((b) => b.isMain) ?? branches[0];
+        return main?.id || scopeBranchId || '';
+      }
+      const real = loadedProduct?.branchId || effectiveProduct?.branchId || product?.branchId || '';
+      return real && real !== 'all' ? real : '';
     })();
 
     const rawSupplierId = formData.supplierId;
@@ -752,7 +760,6 @@ export function ProductDetailDialog({
       : rawSupplierId || undefined;
 
     const sourceSku = String(copiedFrom?.sku || product?.sku || effectiveProduct?.sku || '').trim();
-    const willCreate = asNew || saveAsNew || !product?.id;
     if (willCreate && sourceSku && skuTrim.toUpperCase() === sourceSku.toUpperCase()) {
       const suggested = suggestCopySku(sourceSku, collectUsedSkuKeys());
       set('sku', suggested);
@@ -779,13 +786,13 @@ export function ProductDetailDialog({
       ) || undefined,
       category: resolveProductCategoryName(formData.category, activeCategories, language),
       price: formData.price,
-      price2: formData.price2 || undefined,
-      price3: formData.price3 || undefined,
-      price4: formData.price4 || undefined,
+      price2: Number(formData.price2) || 0,
+      price3: Number(formData.price3) || 0,
+      price4: Number(formData.price4) || 0,
       cost: formData.cost,
       firstCost: willCreate ? formData.cost : (effectiveProduct?.firstCost || product?.firstCost || formData.cost),
-      lastCost: willCreate ? formData.cost : (effectiveProduct?.lastCost || formData.lastCost || formData.cost),
-      avgCost: willCreate ? formData.cost : (formData.avgCost || formData.cost),
+      lastCost: willCreate ? formData.cost : Number((loadedProduct || effectiveProduct)?.lastCost ?? formData.lastCost),
+      avgCost: willCreate ? formData.cost : Number((loadedProduct || effectiveProduct)?.avgCost ?? formData.avgCost),
       stock: isEdit ? stockFromDb : formData.stock,
       preserveStock: isEdit,
       unit: formData.unit,
@@ -804,6 +811,15 @@ export function ProductDetailDialog({
       createdAt: willCreate ? new Date().toISOString() : (effectiveProduct?.createdAt || product?.createdAt || new Date().toISOString()),
       updatedAt: new Date().toISOString(),
     };
+    const baselineCost = Number((loadedProduct || effectiveProduct || product)?.cost);
+    const costChanged = willCreate
+      || !Number.isFinite(baselineCost)
+      || Math.abs(Number(formData.cost) - baselineCost) > 0.0001;
+    if (!costChanged) {
+      delete (savedProduct as { cost?: number }).cost;
+      delete (savedProduct as { lastCost?: number }).lastCost;
+      delete (savedProduct as { avgCost?: number }).avgCost;
+    }
     if (savedProduct.barcode && savedProduct.id) {
       void persistProductBarcode(savedProduct.id, savedProduct.barcode);
     }
@@ -1131,13 +1147,9 @@ export function ProductDetailDialog({
               <Section title={t.productDetailUi.sectionStock}>
                 <div className="grid grid-cols-2 gap-2.5">
                   <Field label={t.inventory.stock}>
-                    {isCreate ? (
-                      <NumericInput integer value={formData.stock} onValueChange={(v) => set('stock', v)} className={fieldControl} />
-                    ) : (
-                      <div className={cn(fieldControl, 'flex items-center rounded-md border bg-muted/50 px-2 font-mono text-sm tabular-nums')}>
-                        {formData.stock}
-                      </div>
-                    )}
+                    <div className={cn(fieldControl, 'flex items-center rounded-md border bg-muted/50 px-2 font-mono text-sm tabular-nums')}>
+                      {isCreate ? 0 : formData.stock}
+                    </div>
                   </Field>
                   <Field label={t.productDetailUi.branch}>
                     <Select value={formData.branchId} onValueChange={(v) => set('branchId', v)}>

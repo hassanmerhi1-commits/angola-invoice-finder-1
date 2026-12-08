@@ -992,8 +992,14 @@ export const api = {
       };
       return apiFetch<any>('/products', { method: 'POST', body: JSON.stringify(payload) });
     },
-    batchImport: async (products: any[]) => {
-      return apiFetch<any>('/products/batch', { method: 'POST', body: JSON.stringify({ products }) });
+    batchImport: async (products: any[], options?: { insertOnly?: boolean }) => {
+      return apiFetch<any>('/products/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          products,
+          ...(options?.insertOnly ? { insertOnly: true } : {}),
+        }),
+      });
     },
     update: async (id: string, data: any) => {
       return apiFetch<any>(`/products/${id}`, { method: 'PUT', body: JSON.stringify(data) });
@@ -2375,9 +2381,12 @@ export const api = {
         return { data: rows };
       });
     },
-    payablesAging: (branchId?: string) => {
-      const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
-      return apiFetch<any[]>(`/payments/payables-aging${qs}`);
+    payablesAging: (branchId?: string, asOf?: string) => {
+      const sp = new URLSearchParams();
+      if (branchId) sp.set('branchId', branchId);
+      if (asOf) sp.set('asOf', asOf);
+      const qs = sp.toString();
+      return apiFetch<any[]>(`/payments/payables-aging${qs ? `?${qs}` : ''}`);
     },
     checklistDues: (branchId?: string) => {
       const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
@@ -2393,9 +2402,12 @@ export const api = {
         '/payments/repair-supplier-payables',
         { method: 'POST' },
       ),
-    receivablesAging: (branchId?: string) => {
-      const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
-      return apiFetch<any[]>(`/payments/receivables-aging${qs}`);
+    receivablesAging: (branchId?: string, asOf?: string) => {
+      const sp = new URLSearchParams();
+      if (branchId) sp.set('branchId', branchId);
+      if (asOf) sp.set('asOf', asOf);
+      const qs = sp.toString();
+      return apiFetch<any[]>(`/payments/receivables-aging${qs ? `?${qs}` : ''}`);
     },
     backfillMissingReceivables: () =>
       apiFetch<{ backfill: unknown; receivablesCount: number }>(
@@ -3982,84 +3994,29 @@ export const api = {
       landingCosts?: number;
       freightSourceAccount?: string;
       freightSourceName?: string;
+      /** Same id on retry returns the already-posted document instead of posting again. */
+      clientRequestId?: string;
     }) => {
       const {
-        enqueueStockMovementSync,
+        enqueueStockAdjustmentSync,
         hasSyncOutbox,
         shouldQueueImmediately,
         probeCityServerReachable,
         shouldQueueOnNetworkError,
       } = await import('@/lib/sync/clientOutbox');
 
-      const queueAdjustmentLines = async () => {
-        if (!hasSyncOutbox()) return null;
-        const movementIds: string[] = [];
-        for (const line of data.lines || []) {
-          const id = generateId();
-          const movementData = {
-            id,
-            productId: line.productId,
-            warehouseId: data.warehouseId,
-            branchId: data.warehouseId,
-            movementType: data.direction,
-            quantity: line.quantity,
-            unitCost: line.unitCost ?? 0,
-            referenceType: data.referenceType || 'adjustment',
-            referenceId: data.referenceNumber,
-            referenceNumber: data.referenceNumber,
-            notes: data.notes || '',
-            createdBy: data.createdBy || 'system',
-            clientRequestId: id,
-          };
-          const ok = await enqueueStockMovementSync({ movementData });
-          if (ok) movementIds.push(id);
-        }
-        if (movementIds.length === 0) return null;
-        return {
-          data: {
-            documentId: data.referenceNumber,
-            referenceNumber: data.referenceNumber,
-            movementIds,
-            journalEntryId: null,
-            totalValue: (data.lines || []).reduce(
-              (s, l) => s + (Number(l.quantity) || 0) * (Number(l.unitCost) || 0),
-              0,
-            ),
-            direction: data.direction,
-            pendingSync: true,
-            productUpdates: [] as {
-              productId: string;
-              sku?: string;
-              stock: number;
-              cost?: number;
-              avgCost?: number;
-              lastCost?: number;
-              taxRate?: number;
-            }[],
-          },
-        };
-      };
-
-      if (hasSyncOutbox() && shouldQueueImmediately()) {
-        const queued = await queueAdjustmentLines();
-        if (queued) return queued;
-      }
-      if (hasSyncOutbox() && !shouldQueueImmediately()) {
-        const reachable = await probeCityServerReachable();
-        if (!reachable) {
-          const queued = await queueAdjustmentLines();
-          if (queued) return queued;
-        }
-      }
-
-      const result = await apiFetch<{
+      const clientRequestId = String(data.clientRequestId || '').trim() || generateId();
+      const body = { ...data, clientRequestId };
+      type StockAdjustmentResponse = {
         documentId: string;
         referenceNumber: string;
         movementIds: string[];
         journalEntryId: string | null;
         totalValue: number;
         direction: string;
+        duplicate?: boolean;
         pendingSync?: boolean;
+        warnings?: string[];
         productUpdates?: {
           productId: string;
           sku?: string;
@@ -4069,10 +4026,64 @@ export const api = {
           lastCost?: number;
           taxRate?: number;
         }[];
-      }>('/transactions/stock-adjustment', { method: 'POST', body: JSON.stringify(data) }, { timeoutMs: 45000 });
-      if (result.error && hasSyncOutbox() && shouldQueueOnNetworkError(result.error)) {
-        const queued = await queueAdjustmentLines();
+      };
+
+      const queueAdjustment = async () => {
+        if (!hasSyncOutbox()) return null;
+        const lines = data.lines || [];
+        if (lines.length === 0) return null;
+        const ok = await enqueueStockAdjustmentSync(body);
+        if (!ok) return null;
+        return {
+          data: {
+            documentId: data.referenceNumber,
+            referenceNumber: data.referenceNumber,
+            movementIds: lines.map(() => generateId()),
+            journalEntryId: null,
+            totalValue: lines.reduce(
+              (s, l) => s + (Number(l.quantity) || 0) * (Number(l.unitCost) || 0),
+              0,
+            ),
+            direction: data.direction,
+            pendingSync: true,
+            duplicate: false,
+            productUpdates: [] as NonNullable<StockAdjustmentResponse['productUpdates']>,
+          } satisfies StockAdjustmentResponse,
+        };
+      };
+
+      if (hasSyncOutbox() && shouldQueueImmediately()) {
+        const queued = await queueAdjustment();
         if (queued) return queued;
+      }
+      if (hasSyncOutbox() && !shouldQueueImmediately()) {
+        const reachable = await probeCityServerReachable();
+        if (!reachable) {
+          const queued = await queueAdjustment();
+          if (queued) return queued;
+        }
+      }
+      const postAdjustment = () => apiFetch<StockAdjustmentResponse>(
+        '/transactions/stock-adjustment',
+        { method: 'POST', body: JSON.stringify(body) },
+        { timeoutMs: 45000 },
+      );
+      const isTimeoutOrAbort = (error?: string) => {
+        const message = String(error || '').toLowerCase();
+        return message.includes('timeout') || message.includes('timed out') || message.includes('abort');
+      };
+      const alreadyPostedHint = 'O pedido pode ter sido gravado. Confira o histórico de stock antes de tentar outra vez.';
+
+      let result = await postAdjustment();
+      // One retry with the same id: the server returns the first document if it already committed.
+      if (result.error && isTimeoutOrAbort(result.error)) {
+        result = await postAdjustment();
+      }
+      // The request may already have committed; the queued event reuses clientRequestId, so the server dedupes it.
+      if (result.error && (isTimeoutOrAbort(result.error) || shouldQueueOnNetworkError(result.error))) {
+        const queued = await queueAdjustment();
+        if (queued) return queued;
+        return { error: alreadyPostedHint };
       }
       return result;
     },

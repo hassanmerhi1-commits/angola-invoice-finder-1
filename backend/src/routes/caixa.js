@@ -1,7 +1,8 @@
 const express = require('express');
 const crypto = require('crypto');
 const db = require('../db');
-const { resolveBranchFilterId } = require('../lib/branchIdMatch');
+const { resolveBranchFilterId, branchKeysEqual } = require('../lib/branchIdMatch');
+const { userHasPermission } = require('../lib/rolePermissions');
 const { requirePermission } = require('../middleware/requirePermission');
 const { attachUserBranchScope, resolveListBranchId, applyWriteBranchOverride } = require('../middleware/branchScope');
 const { buildCaixaReconciliation } = require('../lib/caixaReconciliation');
@@ -15,7 +16,6 @@ const {
   SESSION_OPEN_PERMISSIONS,
   REGISTER_ENSURE_PERMISSIONS,
   REGISTER_SETTINGS_PERMISSIONS,
-  openingBalanceOrZero,
 } = require('../lib/caixaOpenAccess');
 
 async function caixaTablesExist() {
@@ -48,12 +48,20 @@ function personKey(value) {
   return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-/** Who is asking. A shift belongs to this person, not to everyone on the branch. */
-function actorKeys(req, ...explicit) {
-  const keys = [req.user?.id, req.user?.name, ...explicit]
+/** Who is asking. Identity comes from the signed-in user, never from the body. */
+function actorKeys(req) {
+  const keys = [req.user?.id, req.user?.name]
     .map(personKey)
     .filter(Boolean);
   return [...new Set(keys)];
+}
+
+function actorLabel(req) {
+  return String(req.user?.name || req.user?.id || '').trim();
+}
+
+function canCloseAnyShift(user) {
+  return userHasPermission(user?.role, user?.permissionOverrides, 'caixa_close');
 }
 
 function openedByMatches(openedBy, keys) {
@@ -87,10 +95,11 @@ function mapSessionRow(row) {
 }
 
 async function listOpenSessionsForBranch(dbConn, resolvedBranchId, branchId) {
-  const orderBy = dbConn.engine === 'postgres' ? 'opened_at DESC NULLS LAST' : 'opened_at DESC';
-  const branchCol = dbConn.engine === 'postgres' ? 'branch_id::text' : 'CAST(branch_id AS TEXT)';
+  const engine = dbConn.engine || db.engine;
+  const orderBy = engine === 'postgres' ? 'opened_at DESC NULLS LAST' : 'opened_at DESC';
+  const branchCol = engine === 'postgres' ? 'branch_id::text' : 'CAST(branch_id AS TEXT)';
   const norm = (expr) => `REPLACE(LOWER(TRIM(COALESCE(${expr}, ''))), '-', '')`;
-  const result = await dbConn.query(
+  const result = await dbConn.query.bind(dbConn)(
     `SELECT * FROM caixa_sessions
      WHERE status = 'open'
        AND (
@@ -676,7 +685,7 @@ function caixaRouter(broadcastTable) {
       if (!branchId) return res.status(400).json({ error: 'branchId required' });
 
       const resolvedBranchId = (await resolveBranchFilterId(db, branchId)) || branchId;
-      const keys = actorKeys(req, req.query.openedBy, req.query.userId);
+      const keys = actorKeys(req);
       const openRows = await listOpenSessionsForBranch(db, resolvedBranchId, branchId);
       // This till's shift only. Another cashier's open drawer stays theirs.
       let sessionRow = openRows.find((row) => openedByMatches(row.opened_by, keys)) || null;
@@ -704,6 +713,8 @@ function caixaRouter(broadcastTable) {
   });
 
   router.post('/sessions/open', requirePermission(...SESSION_OPEN_PERMISSIONS), async (req, res) => {
+    let client = null;
+    let committed = false;
     try {
       if (!(await caixaTablesExist())) {
         return res.status(503).json({ error: 'Caixa tables not available on server' });
@@ -715,28 +726,78 @@ function caixaRouter(broadcastTable) {
         branchId,
         branchName,
         openingBalance,
-        openedBy,
         date,
         forceNew,
       } = req.body || {};
 
       if (!branchId) return res.status(400).json({ error: 'branchId required' });
+      const owner = actorLabel(req);
+      const userId = String(req.user?.id || '').trim();
+      if (!owner || !userId) {
+        return res.status(401).json({ error: 'Authentication required' });
+      }
+      const openBal = openingBalance == null || openingBalance === '' ? 0 : Number(openingBalance);
+      if (!Number.isFinite(openBal) || openBal < 0) {
+        return res.status(400).json({ error: 'Opening balance must be zero or greater' });
+      }
+      let cxId = isUuid(caixaId) ? String(caixaId).trim() : '';
 
       const resolvedBranchId = (await resolveBranchFilterId(db, branchId)) || branchId;
-      const keys = actorKeys(req, openedBy);
-      const openRows = await listOpenSessionsForBranch(db, resolvedBranchId, branchId);
-      const mine = openRows.filter((row) => openedByMatches(row.opened_by, keys));
+      const keys = actorKeys(req);
+      const wantForceNew = forceNew === true || forceNew === 1 || forceNew === '1' || forceNew === 'true';
+      const today = sqlDateOnly(date) || sqlDateOnly(new Date());
+      const now = new Date().toISOString();
+      const openedAt = req.body?.openedAt && String(req.body.openedAt).trim()
+        ? String(req.body.openedAt).trim()
+        : now;
+
+      client = await db.pool.connect();
+      await client.query('BEGIN');
+      if (db.engine === 'postgres') {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2))`,
+          [String(resolvedBranchId), userId],
+        );
+      }
+
+      const caixaRow = cxId
+        ? await client.query(`SELECT id, branch_id FROM caixas WHERE id = $1 LIMIT 1 FOR UPDATE`, [cxId])
+        : { rows: [] };
+      if (caixaRow.rows.length) {
+        const caixaBranch = caixaRow.rows[0].branch_id;
+        if (!branchKeysEqual(caixaBranch, resolvedBranchId) && !branchKeysEqual(caixaBranch, branchId)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Caixa not found for this branch' });
+        }
+      } else {
+        // Cashiers with only pos_access cannot create registers; the first shift creates the branch register.
+        const branchCaixa = await client.query(
+          `SELECT id FROM caixas WHERE branch_id = $1 ORDER BY created_at ASC LIMIT 1`,
+          [resolvedBranchId],
+        );
+        if (branchCaixa.rows.length) {
+          cxId = String(branchCaixa.rows[0].id);
+        } else {
+          cxId = cxId || crypto.randomUUID();
+          await client.query(
+            `INSERT INTO caixas (id, branch_id, branch_name, name, opening_balance, current_balance, status, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5, 'closed', $6)`,
+            [cxId, resolvedBranchId, branchName || '', `Caixa Principal - ${branchName || branchId}`, openBal, now],
+          );
+        }
+      }
+
+      let openRows = await listOpenSessionsForBranch(client, resolvedBranchId, branchId);
+      let mine = openRows.filter((row) => openedByMatches(row.opened_by, keys));
 
       // A new shift closes only this cashier's leftover. Other drawers stay open.
-      const wantForceNew = forceNew === true || forceNew === 1 || forceNew === '1' || forceNew === 'true';
       if (wantForceNew) {
-        const nowIso = new Date().toISOString();
         for (const row of mine) {
           await applyCaixaClose({
             session: {
               id: row.id,
               caixaId: row.caixa_id,
-              branchId: resolvedBranchId,
+              branchId: row.branch_id || resolvedBranchId,
               date: row.date,
               openingBalance: row.opening_balance,
               closingBalance: Number(row.opening_balance || 0)
@@ -748,60 +809,54 @@ function caixaRouter(broadcastTable) {
               expensesTotal: row.expenses_total,
               adjustments: row.adjustments,
               openedBy: row.opened_by,
-              closedBy: openedBy || req.user?.name || 'system',
+              closedBy: owner,
               openedAt: row.opened_at,
-              closedAt: nowIso,
+              closedAt: now,
               notes: 'Auto-closed before opening a new shift',
             },
-          });
+          }, client);
         }
+        openRows = await listOpenSessionsForBranch(client, resolvedBranchId, branchId);
+        mine = openRows.filter((row) => openedByMatches(row.opened_by, keys));
       }
 
       if (mine.length > 0 && !wantForceNew) {
+        await client.query('COMMIT');
+        committed = true;
         return res.json(mapSessionRow(mine[0]));
       }
 
       const sessionId = isUuid(id) ? String(id).trim() : crypto.randomUUID();
-      const cxId = isUuid(caixaId) ? String(caixaId).trim() : crypto.randomUUID();
-      const today = sqlDateOnly(date) || sqlDateOnly(new Date());
-      const openBal = openingBalanceOrZero(openingBalance);
-      const now = new Date().toISOString();
-      const openedAt = req.body?.openedAt && String(req.body.openedAt).trim()
-        ? String(req.body.openedAt).trim()
-        : now;
-      const owner = openedBy || req.user?.name || req.user?.id || '';
       const othersStillOpen = openRows.some((row) => !openedByMatches(row.opened_by, keys));
       if (othersStillOpen) {
-        await db.query(
-          `INSERT INTO caixas (id, branch_id, branch_name, name, opening_balance, current_balance, status, opened_by, opened_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $5, 'open', $6, $7, $8)
-           ON CONFLICT (id) DO UPDATE SET
-             status = 'open',
-             updated_at = excluded.updated_at`,
-          [cxId, resolvedBranchId, branchName || '', `Caixa Principal - ${branchName || branchId}`, openBal, owner, openedAt, now],
+        await client.query(
+          `UPDATE caixas SET status = 'open', updated_at = $2 WHERE id = $1`,
+          [cxId, now],
         );
       } else {
-        await db.query(
-          `INSERT INTO caixas (id, branch_id, branch_name, name, opening_balance, current_balance, status, opened_by, opened_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $5, 'open', $6, $7, $8)
-           ON CONFLICT (id) DO UPDATE SET
+        await client.query(
+          `UPDATE caixas SET
              status = 'open',
-             opening_balance = excluded.opening_balance,
-             current_balance = excluded.current_balance,
-             opened_by = excluded.opened_by,
-             opened_at = excluded.opened_at,
-             updated_at = excluded.updated_at`,
-          [cxId, resolvedBranchId, branchName || '', `Caixa Principal - ${branchName || branchId}`, openBal, owner, openedAt, now],
+             opening_balance = $2,
+             current_balance = $2,
+             opened_by = $3,
+             opened_at = $4,
+             updated_at = $5
+           WHERE id = $1`,
+          [cxId, openBal, owner, openedAt, now],
         );
       }
 
-      await db.query(
+      await client.query(
         `INSERT INTO caixa_sessions (
           id, caixa_id, branch_id, date, opening_balance, total_in, total_out,
           sales_total, expenses_total, adjustments, status, opened_by, opened_at
         ) VALUES ($1,$2,$3,$4,$5,0,0,0,0,0,'open',$6,$7)`,
         [sessionId, cxId, resolvedBranchId, today, openBal, owner, openedAt],
       );
+
+      await client.query('COMMIT');
+      committed = true;
 
       if (broadcastTable) await broadcastTable('caixa_sessions');
       const row = await db.query(`SELECT * FROM caixa_sessions WHERE id = $1`, [sessionId]);
@@ -811,12 +866,17 @@ function caixaRouter(broadcastTable) {
         action: 'open',
         branchId,
         description: `Caixa aberta — ${branchName || branchId} (saldo ${openBal})`,
-        newValues: { openingBalance: openBal, openedBy, forceNew: wantForceNew },
+        newValues: { openingBalance: openBal, openedBy: owner, forceNew: wantForceNew },
       });
       res.status(201).json(mapSessionRow(row.rows[0]));
     } catch (error) {
+      if (client && !committed) {
+        try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+      }
       console.error('[CAIXA] session open:', error);
       res.status(500).json({ error: error.message || 'Failed to open caixa session' });
+    } finally {
+      if (client) client.release();
     }
   });
 
@@ -825,7 +885,18 @@ function caixaRouter(broadcastTable) {
   router.post('/gl/post', requirePermission('pos_access', 'caixa_open', 'caixa_close', 'admin_settings'), async (req, res) => {
     try {
       applyWriteBranchOverride(req, req.body, ['branchId'], 'CAIXA GL');
-      const result = await postCaixaGlMovement(req.body || {});
+      const body = req.body || {};
+      const direction = String(body.direction || '').toLowerCase();
+      const refType = String(body.referenceType || body.reference_type || '').trim().toLowerCase();
+      if (direction === 'out' && !canCloseAnyShift(req.user)) {
+        // Cashiers still pay till expenses (expense_create). Other cash-out journals need caixa_close.
+        const expenseOut = refType === 'expense'
+          && userHasPermission(req.user?.role, req.user?.permissionOverrides, 'expense_create');
+        if (!expenseOut) {
+          return res.status(403).json({ error: 'Permission denied', required: ['caixa_close'] });
+        }
+      }
+      const result = await postCaixaGlMovement(body);
       if (broadcastTable) {
         try { await broadcastTable('journal_entries'); } catch (_) { /* non-fatal */ }
       }
@@ -847,7 +918,8 @@ function caixaRouter(broadcastTable) {
       if (isBranchCaixaMissingError(error)) {
         return res.status(409).json({ error: error.message, code: BRANCH_CAIXA_GL_MISSING });
       }
-      res.status(500).json({ error: error.message || 'Failed to post GL entry' });
+      const status = Number(error.status) || 500;
+      res.status(status).json({ error: error.message || 'Failed to post GL entry' });
     }
   });
 
@@ -881,48 +953,66 @@ function caixaRouter(broadcastTable) {
       const body = req.body || {};
       applyWriteBranchOverride(req, body, ['branchId'], 'CAIXA CLOSE');
       const existingSession = await db.query(
-        'SELECT branch_id, opened_by, caixa_id FROM caixa_sessions WHERE id = $1',
+        'SELECT branch_id, opened_by, caixa_id, date, opening_balance, opened_at FROM caixa_sessions WHERE id = $1',
         [id],
       );
-      const forced = req.branchScope?.forceBranchId;
-      if (forced && existingSession.rows[0] && String(existingSession.rows[0].branch_id) !== String(forced)) {
+      if (!existingSession.rows.length) {
         return res.status(404).json({ error: 'Session not found' });
       }
-      const keys = actorKeys(req, body.closedBy || body.openedBy);
-      const ownerKey = existingSession.rows[0]?.opened_by;
-      if (ownerKey && !openedByMatches(ownerKey, keys)) {
+      const sessionRow = existingSession.rows[0];
+      const forced = req.branchScope?.forceBranchId;
+      if (forced && !branchKeysEqual(sessionRow.branch_id, forced)) {
+        return res.status(404).json({ error: 'Session not found' });
+      }
+      const keys = actorKeys(req);
+      const ownerKey = sessionRow.opened_by;
+      if ((!ownerKey || !openedByMatches(ownerKey, keys)) && !canCloseAnyShift(req.user)) {
         return res.status(403).json({ error: 'You can only close your own shift' });
       }
+      const caixaId = sessionRow.caixa_id || null;
+      if (caixaId) {
+        const caixa = await db.query(
+          'SELECT id, branch_id FROM caixas WHERE id = $1',
+          [caixaId],
+        );
+        if (!caixa.rows.length
+          || (sessionRow.branch_id && !branchKeysEqual(caixa.rows[0].branch_id, sessionRow.branch_id))) {
+          return res.status(400).json({ error: 'Caixa does not belong to this session branch' });
+        }
+      }
+      const closer = actorLabel(req);
       const closingBalance = body.closingBalance ?? body.countedCash;
       const closedAt = body.closedAt || new Date().toISOString();
+      const branchId = sessionRow.branch_id;
       const result = await applyCaixaClose({
         session: {
           id,
-          caixaId: body.caixaId,
-          branchId: body.branchId,
-          date: body.date,
-          openingBalance: body.openingBalance,
+          caixaId,
+          branchId,
+          date: body.date || sessionRow.date,
+          openingBalance: sessionRow.opening_balance,
           closingBalance,
           totalIn: body.totalIn,
           totalOut: body.totalOut,
           salesTotal: body.salesTotal,
           expensesTotal: body.expensesTotal,
           adjustments: body.adjustments,
-          openedBy: body.openedBy,
-          closedBy: body.closedBy,
-          openedAt: body.openedAt,
+          openedBy: ownerKey,
+          closedBy: closer,
+          openedAt: sessionRow.opened_at,
           closedAt,
           notes: body.notes,
           expectedCash: body.expectedCash,
         },
-        caixa: body.caixa,
-      });
+      }, null, { allowInsert: false });
+      if (result?.reason === 'session not found') {
+        return res.status(404).json({ error: 'Session not found' });
+      }
 
       // A duplicate row for this same cashier can be sealed. Another cashier's
       // open shift on this branch must stay open.
-      const branchId = body.branchId;
       let sealedExtra = 0;
-      const ownerKeys = actorKeys(req, ownerKey || body.openedBy || body.closedBy);
+      const ownerKeys = [personKey(ownerKey)].filter(Boolean);
       if (branchId) {
         const resolvedBranchId = (await resolveBranchFilterId(db, branchId)) || branchId;
         const leftovers = await listOpenSessionsForBranch(db, resolvedBranchId, branchId);
@@ -933,7 +1023,7 @@ function caixaRouter(broadcastTable) {
             session: {
               id: row.id,
               caixaId: row.caixa_id,
-              branchId: resolvedBranchId,
+              branchId: row.branch_id || resolvedBranchId,
               date: row.date,
               openingBalance: row.opening_balance,
               closingBalance: Number(row.opening_balance || 0)
@@ -945,21 +1035,13 @@ function caixaRouter(broadcastTable) {
               expensesTotal: row.expenses_total,
               adjustments: row.adjustments,
               openedBy: row.opened_by,
-              closedBy: body.closedBy || req.user?.name || 'system',
+              closedBy: closer,
               openedAt: row.opened_at,
               closedAt,
               notes: body.notes || 'Closed duplicate shift for this cashier',
             },
-          });
+          }, null, { allowInsert: false });
           sealedExtra += 1;
-        }
-        const stillOpen = await listOpenSessionsForBranch(db, resolvedBranchId, branchId);
-        const caixaId = existingSession.rows[0]?.caixa_id || body.caixaId;
-        if (stillOpen.length > 0 && caixaId) {
-          await db.query(
-            `UPDATE caixas SET status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-            [caixaId],
-          );
         }
       }
 
@@ -971,18 +1053,19 @@ function caixaRouter(broadcastTable) {
         table: 'caixa_sessions',
         id,
         action: 'close',
-        branchId: body.branchId,
-        description: `Caixa fechada — ${body.branchId || id}${sealedExtra ? ` (+${sealedExtra} leftover)` : ''}`,
+        branchId,
+        description: `Caixa fechada — ${branchId || id}${sealedExtra ? ` (+${sealedExtra} leftover)` : ''}`,
         newValues: {
           closingBalance,
-          closedBy: body.closedBy,
+          closedBy: closer,
           sealedExtra,
         },
       });
       res.json({ ...result, sealedExtra });
     } catch (error) {
       console.error('[CAIXA] session close:', error);
-      res.status(500).json({ error: error.message || 'Failed to close caixa session' });
+      const status = Number(error.status) || 500;
+      res.status(status).json({ error: error.message || 'Failed to close caixa session' });
     }
   });
 

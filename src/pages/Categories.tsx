@@ -256,13 +256,26 @@ export default function Categories() {
         setDeleteDialogOpen(false);
         return;
       }
-      deleteCategory(selectedCategory.id);
-      toast({
-        title: t.categoriesUi.deletedTitle,
-        description: t.categoriesUi.deletedDesc.replace('{name}', selectedCategory.name),
-      });
+      const target = selectedCategory;
       setDeleteDialogOpen(false);
-      setSelectedCategory(null);
+      void deleteCategory(target.id)
+        .then(() => {
+          toast({
+            title: t.categoriesUi.deletedTitle,
+            description: t.categoriesUi.deletedDesc.replace('{name}', target.name),
+          });
+          setSelectedCategory(null);
+        })
+        .catch((error) => {
+          const message = error instanceof Error ? error.message : '';
+          toast({
+            title: t.categoriesUi.cannotDeleteTitle,
+            description: !message || message === 'destination_required'
+              ? t.categoriesUi.cannotDeleteHasProducts.replace('{count} ', '')
+              : message,
+            variant: 'destructive',
+          });
+        });
     }
   };
 

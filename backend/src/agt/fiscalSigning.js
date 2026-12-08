@@ -47,20 +47,101 @@ function rsaSignCanonical(canonicalString, privateKeyPem) {
   return signer.sign(privateKeyPem, 'base64');
 }
 
-async function getPreviousShortHash(tableName, branchId, excludeId) {
-  const result = await db.query(
-    `SELECT saft_hash FROM ${tableName}
+const IDENT = /^[a-z_]+$/;
+const columnCache = new Map();
+
+function assertIdent(name) {
+  if (!IDENT.test(String(name || ''))) throw new Error(`Invalid identifier: ${name}`);
+  return name;
+}
+
+function hasRealSaftHash(hash) {
+  const value = String(hash || '').trim();
+  return value.length >= 4 && value !== '0' && value !== '----';
+}
+
+async function hasColumn(table, column) {
+  const safeTable = assertIdent(table);
+  const safeColumn = assertIdent(column);
+  const key = `${db.engine}:${safeTable}.${safeColumn}`;
+  if (columnCache.has(key)) return columnCache.get(key);
+  let ok = false;
+  if (db.engine === 'postgres') {
+    const found = await db.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+       LIMIT 1`,
+      [safeTable, safeColumn],
+    );
+    ok = found.rows.length > 0;
+  } else {
+    try {
+      await db.query(`SELECT ${safeColumn} FROM ${safeTable} WHERE 0 = 1`);
+      ok = true;
+    } catch (_) {
+      ok = false;
+    }
+  }
+  columnCache.set(key, ok);
+  return ok;
+}
+
+async function seriesTypeColumn(table) {
+  if (await hasColumn(table, 'invoice_type')) return 'invoice_type';
+  if (await hasColumn(table, 'doc_type')) return 'doc_type';
+  return null;
+}
+
+/**
+ * Predecessor in the same series (invoice type + number prefix), by sequence,
+ * not by insert time. Two tills can otherwise both chain to the same document.
+ */
+async function getPreviousShortHash(client, {
+  table,
+  numberCol,
+  branchId,
+  excludeId,
+  documentNumber,
+  typeValue,
+}) {
+  const safeTable = assertIdent(table);
+  const safeNumber = assertIdent(numberCol);
+  const prefixExpr = `RTRIM(${safeNumber}, '0123456789')`;
+  const seqExpr = `CAST(NULLIF(SUBSTR(${safeNumber}, LENGTH(${prefixExpr}) + 1), '') AS INTEGER)`;
+  const order = db.engine === 'postgres'
+    ? `${seqExpr} DESC NULLS LAST`
+    : `${seqExpr} DESC`;
+  const createdOrder = (await hasColumn(safeTable, 'created_at'))
+    ? `, created_at DESC`
+    : '';
+  const typeCol = await seriesTypeColumn(safeTable);
+
+  const params = [branchId, excludeId];
+  let seriesClause = '';
+  const docNo = String(documentNumber || '').trim();
+  if (docNo) {
+    params.push(docNo);
+    seriesClause += ` AND ${prefixExpr} = RTRIM($${params.length}, '0123456789')`;
+  }
+  if (typeCol && typeValue != null && String(typeValue).trim() !== '') {
+    params.push(String(typeValue));
+    seriesClause += ` AND ${typeCol} IS NOT DISTINCT FROM $${params.length}`;
+  }
+
+  const result = await client.query(
+    `SELECT saft_hash FROM ${safeTable}
      WHERE branch_id IS NOT DISTINCT FROM $1
        AND id != $2
        AND saft_hash IS NOT NULL
-     ORDER BY created_at DESC
+       ${seriesClause}
+     ORDER BY ${order}${createdOrder}
      LIMIT 1`,
-    [branchId, excludeId],
+    params,
   );
   return result.rows[0]?.saft_hash || '0';
 }
 
-async function persistFiscalSignature({
+async function persistFiscalSignature(client, {
   entityType,
   entityId,
   documentNumber,
@@ -73,7 +154,8 @@ async function persistFiscalSignature({
   systemEntryDate,
 }) {
   const id = crypto.randomUUID();
-  await db.query(
+  const query = client.query.bind(client);
+  await query(
     `INSERT INTO fiscal_signatures (
       id, entity_type, entity_id, document_number, branch_id,
       signing_key_id, content_hash, previous_hash, signature_data, algorithm, system_entry_date
@@ -103,8 +185,10 @@ async function persistFiscalSignature({
   );
 
   if (entityType === 'sale') {
+    const savepoint = 'invoice_sig';
     try {
-      await db.query(
+      await query(`SAVEPOINT ${savepoint}`);
+      await query(
         `INSERT INTO invoice_signatures (
           invoice_id, invoice_number, signing_key_id, signature_data, signed_content_hash, algorithm
         ) VALUES ($1,$2,$3,$4,$5,$6)
@@ -122,8 +206,12 @@ async function persistFiscalSignature({
           algorithm,
         ],
       );
+      await query(`RELEASE SAVEPOINT ${savepoint}`);
     } catch (_) {
-      /* legacy sqlite without unique constraint */
+      try {
+        await query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        await query(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch (_) { /* legacy sqlite without the table */ }
     }
   }
 }
@@ -134,68 +222,123 @@ async function persistFiscalSignature({
 async function signFiscalEntity(entityType, entityId, options = {}) {
   const config = ENTITY_TABLE[entityType];
   if (!config) throw new Error(`Unsupported entity type: ${entityType}`);
-
-  const docRes = await db.query(`SELECT * FROM ${config.table} WHERE id = $1`, [entityId]);
-  if (!docRes.rows.length) return null;
-  const doc = docRes.rows[0];
-
-  const documentNumber = doc[config.numberCol];
-  const branchId = doc.branch_id;
-  const documentDate = doc[config.dateCol] || doc.created_at || new Date().toISOString();
-  const total = options.total != null
-    ? options.total
-    : Number(doc[config.totalCol] ?? doc.total_weight ?? 0);
-  const systemDate = options.systemDate || new Date().toISOString();
-
-  const previousHash = await getPreviousShortHash(config.table, branchId, entityId);
-  const canonicalString = buildCanonicalString({
-    documentDate,
-    systemDate,
-    documentNumber,
-    total,
-    previousHash,
-  });
-  const contentHash = hashCanonical(canonicalString);
-  const shortHash = shortHashFromFull(contentHash);
-
-  let signatureData = null;
-  let signingKeyId = null;
-  let algorithm = 'SHA-256';
+  assertIdent(config.table);
 
   const signingMaterial = await loadActiveSigningMaterial();
-  if (signingMaterial?.privateKeyPem) {
-    signatureData = rsaSignCanonical(canonicalString, signingMaterial.privateKeyPem);
-    signingKeyId = signingMaterial.keyId;
-    algorithm = 'RSA-SHA256';
+  await hasColumn(config.table, 'created_at');
+  await seriesTypeColumn(config.table);
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const first = await client.query(
+      `SELECT * FROM ${config.table} WHERE id = $1`,
+      [entityId],
+    );
+    if (!first.rows.length) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const branchKey = first.rows[0].branch_id == null ? '' : String(first.rows[0].branch_id);
+    if (db.engine === 'postgres') {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('agt-sign:' || $1 || ':' || COALESCE($2, '')))`,
+        [config.table, branchKey],
+      );
+    }
+
+    const docRes = await client.query(
+      `SELECT * FROM ${config.table} WHERE id = $1 FOR UPDATE`,
+      [entityId],
+    );
+    if (!docRes.rows.length) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    const doc = docRes.rows[0];
+    if (hasRealSaftHash(doc.saft_hash) && !options.force) {
+      await client.query('COMMIT');
+      return {
+        alreadySigned: true,
+        shortHash: doc.saft_hash,
+        contentHash: null,
+        previousHash: null,
+        signatureData: null,
+        algorithm: null,
+        signingKeyId: null,
+      };
+    }
+
+    const documentNumber = doc[config.numberCol];
+    const branchId = doc.branch_id;
+    const documentDate = doc[config.dateCol] || doc.created_at || new Date().toISOString();
+    const total = options.total != null
+      ? options.total
+      : Number(doc[config.totalCol] ?? doc.total_weight ?? 0);
+    const systemDate = options.systemDate || new Date().toISOString();
+    const typeValue = doc.invoice_type != null ? doc.invoice_type : doc.doc_type;
+
+    const previousHash = await getPreviousShortHash(client, {
+      table: config.table,
+      numberCol: config.numberCol,
+      branchId,
+      excludeId: entityId,
+      documentNumber,
+      typeValue,
+    });
+    const canonicalString = buildCanonicalString({
+      documentDate,
+      systemDate,
+      documentNumber,
+      total,
+      previousHash,
+    });
+    const contentHash = hashCanonical(canonicalString);
+    const shortHash = shortHashFromFull(contentHash);
+
+    let signatureData = null;
+    let signingKeyId = null;
+    let algorithm = 'SHA-256';
+    if (signingMaterial?.privateKeyPem) {
+      signatureData = rsaSignCanonical(canonicalString, signingMaterial.privateKeyPem);
+      signingKeyId = signingMaterial.keyId;
+      algorithm = 'RSA-SHA256';
+    }
+
+    await client.query(
+      `UPDATE ${config.table} SET saft_hash = $1 WHERE id = $2`,
+      [shortHash, entityId],
+    );
+
+    await persistFiscalSignature(client, {
+      entityType,
+      entityId,
+      documentNumber,
+      branchId,
+      signingKeyId,
+      contentHash,
+      previousHash,
+      signatureData,
+      algorithm,
+      systemEntryDate: systemDate,
+    });
+
+    await client.query('COMMIT');
+    return {
+      canonicalString,
+      contentHash,
+      shortHash,
+      previousHash,
+      signatureData,
+      algorithm,
+      signingKeyId,
+    };
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
   }
-
-  await db.query(
-    `UPDATE ${config.table} SET saft_hash = $1 WHERE id = $2`,
-    [shortHash, entityId],
-  );
-
-  await persistFiscalSignature({
-    entityType,
-    entityId,
-    documentNumber,
-    branchId,
-    signingKeyId,
-    contentHash,
-    previousHash,
-    signatureData,
-    algorithm,
-    systemEntryDate: systemDate,
-  });
-
-  return {
-    canonicalString,
-    contentHash,
-    shortHash,
-    previousHash,
-    signatureData,
-    algorithm,
-    signingKeyId,
-  };
 }
 
 async function verifyFiscalEntity(entityType, entityId) {

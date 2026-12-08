@@ -84,14 +84,14 @@ async function listStockBySku(db, sku, productId) {
       branchName: b.name || b.code || id,
       branchCode: b.code || '',
       isMain: Boolean(b.is_main),
-      stock: Math.max(0, Number(stockByWarehouse.get(key)) || 0),
+      stock: Number(stockByWarehouse.get(key)) || 0,
     };
   });
 
   for (const [key, ledger] of stockByWarehouse) {
     if (used.has(key)) continue;
-    const stock = Math.max(0, Number(ledger) || 0);
-    if (!(stock > 0.0001)) continue;
+    const stock = Number(ledger) || 0;
+    if (!(Math.abs(stock) > 0.0001)) continue;
     used.add(key);
     rows.push({
       branchId: key,

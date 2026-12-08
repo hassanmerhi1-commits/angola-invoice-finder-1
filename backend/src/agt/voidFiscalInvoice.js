@@ -4,7 +4,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { createJournalEntry } = require('../accounting');
-const { restoreStockAtCurrentCost, auditLog, validatePeriod } = require('../transactionEngine');
+const { restoreStockAtCurrentCost, auditLog, validatePeriod, luandaBusinessDate } = require('../transactionEngine');
 const { getAgtConfigWithSecrets } = require('./agtConfig');
 const { transmitVoid } = require('./connector');
 const { requireBranchCaixaGlAccountCode, linkOrphanBranchCaixaAccounts } = require('../lib/resolveBranchCaixaGlAccount');
@@ -14,9 +14,52 @@ const {
 } = require('../lib/branchPostingAccounts');
 const { isCashPaymentMethod } = require('../lib/caixaCashRefund');
 const { resolveSaleJournalAmounts } = require('../lib/saleJournalAmounts');
+const { runOptionalInSavepoint } = require('../lib/pgSavepoint');
 
 function roundMoney(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+const SETTLEMENT_SKIP = new Set(['711', '261', '3452']);
+
+/** Every settlement debit on the original sale journal (cash, card, bank, customer). */
+async function postedSaleSettlementDebits(client, saleId) {
+  const result = await client.query(
+    `SELECT coa.code AS code, jel.debit_amount
+     FROM journal_entries je
+     JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
+     JOIN chart_of_accounts coa ON coa.id = jel.account_id
+     WHERE je.reference_type = 'sale' AND CAST(je.reference_id AS TEXT) = CAST($1 AS TEXT)
+       AND COALESCE(jel.debit_amount, 0) > 0`,
+    [saleId],
+  );
+  const lines = [];
+  for (const row of result.rows || []) {
+    const code = String(row.code || '').trim();
+    if (!code || SETTLEMENT_SKIP.has(code)) continue;
+    const amount = roundMoney(row.debit_amount);
+    if (amount <= 0) continue;
+    lines.push({ accountCode: code, amount });
+  }
+  return lines;
+}
+
+async function mixedSaleNetCash(client, sale) {
+  try {
+    const result = await client.query(
+      `SELECT COALESCE(SUM(amount), 0) AS cash
+       FROM sale_payments
+       WHERE CAST(sale_id AS TEXT) = CAST($1 AS TEXT)
+         AND LOWER(TRIM(method)) = 'cash'`,
+      [sale.id],
+    );
+    const cash = roundMoney(result.rows[0]?.cash || 0);
+    const change = roundMoney(sale.change || 0);
+    return roundMoney(Math.max(0, cash - change));
+  } catch (err) {
+    if (/no such table|does not exist|42P01|sale_payments/i.test(String(err.message || ''))) return 0;
+    throw err;
+  }
 }
 
 async function voidFiscalInvoice(invoiceId, options = {}) {
@@ -94,7 +137,7 @@ async function voidFiscalInvoice(invoiceId, options = {}) {
       throw new Error('Factura já está anulada');
     }
 
-    const today = new Date().toISOString().split('T')[0];
+    const today = luandaBusinessDate(new Date());
     await validatePeriod(client, today);
 
     const itemsRes = await client.query('SELECT * FROM sale_items WHERE sale_id = $1', [invoiceId]);
@@ -132,34 +175,55 @@ async function voidFiscalInvoice(invoiceId, options = {}) {
     const total = saleAmounts.total;
     const paymentMethod = sale.payment_method || 'cash';
 
-    let cashAccountCode = await postedSaleSettlementAccount(client, invoiceId);
     const payMethod = String(paymentMethod || '').toLowerCase();
-    if (cashAccountCode) {
-      // Reverse the till, customer, or bank account the sale actually used.
-    } else if (isCashPaymentMethod(paymentMethod)) {
-      await linkOrphanBranchCaixaAccounts(client);
-      cashAccountCode = await requireBranchCaixaGlAccountCode(client, {
-        branchId,
-        branchName: sale.branch_name,
-        branchCode: sale.branch_code,
-        saleId: invoiceId,
-        caixaId: sale.caixa_id,
-      });
-    } else if (payMethod === 'credit') {
-      const { resolveEntityAccountCode } = require('../lib/entityCoaAccounts');
-      cashAccountCode = await resolveEntityAccountCode(
-        client,
-        'client',
-        sale.client_id || null,
-        sale.customer_name || '',
-      );
-    } else {
-      const { resolveBankGlForTreasury } = require('../lib/bankGlAccounts');
-      cashAccountCode = await resolveBankGlForTreasury(client, { branchId });
+    let settlementCredits = null;
+    if (payMethod === 'mixed') {
+      const debits = await postedSaleSettlementDebits(client, invoiceId);
+      const postedSum = roundMoney(debits.reduce((sum, line) => sum + line.amount, 0));
+      if (debits.length && Math.abs(postedSum - total) <= 0.01) {
+        settlementCredits = debits.map((line) => ({
+          accountCode: line.accountCode,
+          description: `Anulação ${invoiceNumber}`,
+          debit: 0,
+          credit: line.amount,
+        }));
+      }
+    }
+    if (!settlementCredits) {
+      let cashAccountCode = await postedSaleSettlementAccount(client, invoiceId);
+      if (cashAccountCode) {
+        // Reverse the till, customer, or bank account the sale actually used.
+      } else if (payMethod === 'cash' || (isCashPaymentMethod(paymentMethod) && payMethod !== 'mixed')) {
+        await linkOrphanBranchCaixaAccounts(client);
+        cashAccountCode = await requireBranchCaixaGlAccountCode(client, {
+          branchId,
+          branchName: sale.branch_name,
+          branchCode: sale.branch_code,
+          saleId: invoiceId,
+          caixaId: sale.caixa_id,
+        });
+      } else if (payMethod === 'credit') {
+        const { resolveEntityAccountCode } = require('../lib/entityCoaAccounts');
+        cashAccountCode = await resolveEntityAccountCode(
+          client,
+          'client',
+          sale.client_id || null,
+          sale.customer_name || '',
+        );
+      } else {
+        const { resolveBankGlForTreasury } = require('../lib/bankGlAccounts');
+        cashAccountCode = await resolveBankGlForTreasury(client, { branchId });
+      }
+      settlementCredits = [{
+        accountCode: cashAccountCode,
+        description: `Anulação ${invoiceNumber}`,
+        debit: 0,
+        credit: total,
+      }];
     }
 
     const reverseLines = [
-      { accountCode: cashAccountCode, description: `Anulação ${invoiceNumber}`, debit: 0, credit: total },
+      ...settlementCredits,
       { accountCode: await resolveRevenueAccountForDocument(client, { saleId: invoiceId, branchId }), description: `Anulação receita ${invoiceNumber}`, debit: subtotal, credit: 0 },
     ];
     if (taxAmount > 0) {
@@ -248,11 +312,40 @@ async function voidFiscalInvoice(invoiceId, options = {}) {
       [agtResult.agtStatus || 'voided', invoiceId],
     );
 
-    try {
+    await runOptionalInSavepoint(client, 'void_tax_summary', async () => {
       const { deleteTaxSummaries } = require('../lib/taxSummaries');
       await deleteTaxSummaries(client, 'sale', invoiceId);
-    } catch (taxErr) {
+    }, (taxErr) => {
       console.warn('[VOID] tax summary cleanup skipped:', taxErr.message);
+    });
+
+    let drawerAmount = 0;
+    if (sale.caixa_session_id && payMethod === 'cash') {
+      drawerAmount = total;
+    } else if (sale.caixa_session_id && payMethod === 'mixed') {
+      drawerAmount = await mixedSaleNetCash(client, sale);
+    }
+    if (drawerAmount > 0.001) {
+      await runOptionalInSavepoint(client, 'void_caixa_session', async () => {
+        await client.query(
+          `UPDATE caixa_sessions
+           SET total_in = COALESCE(total_in, 0) - $2,
+               sales_total = COALESCE(sales_total, 0) - $2
+           WHERE CAST(id AS TEXT) = CAST($1 AS TEXT) AND status = 'open'`,
+          [sale.caixa_session_id, drawerAmount],
+        );
+        if (sale.caixa_id) {
+          await client.query(
+            `UPDATE caixas
+             SET current_balance = COALESCE(current_balance, 0) - $2,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [sale.caixa_id, drawerAmount],
+          );
+        }
+      }, (caixaErr) => {
+        console.warn('[VOID] caixa session reversal skipped:', caixaErr.message);
+      });
     }
 
     await auditLog(client, {

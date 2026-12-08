@@ -38,47 +38,58 @@ async function mirrorSaleEvent(payload) {
   const { sale, items } = payload;
   if (!sale?.id) return { skipped: true, reason: 'no sale' };
 
-  const dup = await db.query(
-    `SELECT id FROM sales WHERE id = $1 OR client_request_id = $2 LIMIT 1`,
-    [sale.id, sale.client_request_id || sale.id]
-  );
-  if (dup.rows.length > 0) {
-    return { skipped: true, reason: 'duplicate', id: dup.rows[0].id };
-  }
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const dup = await client.query(
+      `SELECT id FROM sales WHERE id = $1 OR client_request_id = $2 LIMIT 1`,
+      [sale.id, sale.client_request_id || sale.id]
+    );
+    if (dup.rows.length > 0) {
+      await client.query('COMMIT');
+      return { skipped: true, reason: 'duplicate', id: dup.rows[0].id };
+    }
 
-  await db.query(
-    `INSERT INTO sales (id, invoice_number, branch_id, cashier_id, cashier_name,
-      subtotal, tax_amount, discount, total, payment_method, amount_paid, change,
-      customer_nif, customer_name, status, saft_hash, agt_status, agt_code, agt_validated_at,
-      client_request_id, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
-    [
-      sale.id, sale.invoice_number, sale.branch_id, sale.cashier_id, sale.cashier_name,
-      sale.subtotal, sale.tax_amount, sale.discount || 0, sale.total,
-      sale.payment_method, sale.amount_paid, sale.change,
-      sale.customer_nif, sale.customer_name, sale.status || 'completed',
-      sale.saft_hash, sale.agt_status, sale.agt_code, sale.agt_validated_at,
-      sale.client_request_id || sale.id,
-      sale.created_at || new Date().toISOString(),
-      sale.updated_at || sale.created_at || new Date().toISOString(),
-    ]
-  );
-
-  for (const item of items || []) {
-    const itemId = item.id || crypto.randomUUID();
-    const exists = await db.query(`SELECT 1 FROM sale_items WHERE id = $1`, [itemId]);
-    if (exists.rows.length) continue;
-    await db.query(
-      `INSERT INTO sale_items (id, sale_id, product_id, product_name, sku, quantity,
-        unit_price, discount, tax_rate, tax_amount, subtotal)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+    await client.query(
+      `INSERT INTO sales (id, invoice_number, branch_id, cashier_id, cashier_name,
+        subtotal, tax_amount, discount, total, payment_method, amount_paid, change,
+        customer_nif, customer_name, status, saft_hash, agt_status, agt_code, agt_validated_at,
+        client_request_id, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
       [
-        itemId, sale.id, item.product_id, item.product_name, item.sku, item.quantity,
-        item.unit_price, item.discount || 0, item.tax_rate, item.tax_amount, item.subtotal,
+        sale.id, sale.invoice_number, sale.branch_id, sale.cashier_id, sale.cashier_name,
+        sale.subtotal, sale.tax_amount, sale.discount || 0, sale.total,
+        sale.payment_method, sale.amount_paid, sale.change,
+        sale.customer_nif, sale.customer_name, sale.status || 'completed',
+        sale.saft_hash, sale.agt_status, sale.agt_code, sale.agt_validated_at,
+        sale.client_request_id || sale.id,
+        sale.created_at || new Date().toISOString(),
+        sale.updated_at || sale.created_at || new Date().toISOString(),
       ]
     );
+
+    for (const item of items || []) {
+      const itemId = item.id || crypto.randomUUID();
+      const exists = await client.query(`SELECT 1 FROM sale_items WHERE id = $1`, [itemId]);
+      if (exists.rows.length) continue;
+      await client.query(
+        `INSERT INTO sale_items (id, sale_id, product_id, product_name, sku, quantity,
+          unit_price, discount, tax_rate, tax_amount, subtotal)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [
+          itemId, sale.id, item.product_id, item.product_name, item.sku, item.quantity,
+          item.unit_price, item.discount || 0, item.tax_rate, item.tax_amount, item.subtotal,
+        ]
+      );
+    }
+    await client.query('COMMIT');
+    return { mirrored: true, id: sale.id };
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
   }
-  return { mirrored: true, id: sale.id };
 }
 
 async function mirrorPaymentEvent(payload) {
@@ -270,7 +281,7 @@ module.exports = function syncIngestRouter(broadcastTable) {
         const key = ev.idempotencyKey || ev.idempotency_key;
         const type = ev.type || ev.event_type;
         try {
-          const result = await applyClientIngestEvent(poolClient, ev);
+          const result = await applyClientIngestEvent(poolClient, ev, req.syncAuth);
           if (result.ok !== false) {
             await logSyncAudit({
               eventType: type,
@@ -396,7 +407,7 @@ module.exports = function syncIngestRouter(broadcastTable) {
         const key = ev.idempotencyKey || ev.idempotency_key;
         const type = ev.type || ev.event_type;
         try {
-          const result = await applyClientIngestEvent(poolClient, ev);
+          const result = await applyClientIngestEvent(poolClient, ev, req.syncAuth);
           if (result.ok !== false) {
             await logSyncAudit({
               eventType: type,

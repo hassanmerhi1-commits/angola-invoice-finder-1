@@ -7,6 +7,7 @@ import { Download, FileText, Loader2, Wrench } from 'lucide-react';
 import { toast } from '@/hooks/use-toast';
 import { isDemoMode } from '@/lib/api/config';
 import { format, parseISO } from 'date-fns';
+import { pt } from 'date-fns/locale';
 import { exportReportExcel } from '@/lib/reportExport';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
@@ -14,6 +15,7 @@ import { useSharedReportFilters } from '@/contexts/ReportsPeriodContext';
 import { ReportStatStrip } from '@/components/reports/ReportStatStrip';
 import { ReportStockStatus } from '@/components/reports/ReportStockStatus';
 import { localISODate } from '@/lib/workingDayAccess';
+import { formatAgingAsOfDate, isPastAgingAsOf } from '@/lib/reports/agingAsOfCaption';
 
 function calendarDaysBetween(fromYmd: string, toYmd: string): number {
   const [fy, fm, fd] = fromYmd.split('-').map(Number);
@@ -59,6 +61,8 @@ export default function AccountsPayableReport() {
   const { apiBranchId, dateTo, shared } = useSharedReportFilters();
   const asOf = shared ? dateTo : localISODate();
   const today = localISODate();
+  const pastAsOf = isPastAgingAsOf(asOf, today);
+  const asOfLabel = formatAgingAsOfDate(asOf, locale);
   const [expandedSupplier, setExpandedSupplier] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [repairing, setRepairing] = useState(false);
@@ -71,7 +75,7 @@ export default function AccountsPayableReport() {
     setLoading(true);
     let res: { data?: unknown; error?: string };
     try {
-      res = await api.payments.payablesAging(apiBranchId || undefined);
+      res = await api.payments.payablesAging(apiBranchId || undefined, pastAsOf ? asOf : undefined);
     } catch (e) {
       res = { error: e instanceof Error ? e.message : String(e) };
     }
@@ -88,7 +92,7 @@ export default function AccountsPayableReport() {
 
   useEffect(() => {
     void loadPayables();
-  }, [apiBranchId]);
+  }, [apiBranchId, asOf]);
 
   const handleRepairPayables = async () => {
     if (isDemoMode()) {
@@ -278,9 +282,12 @@ export default function AccountsPayableReport() {
                 {t.reportsUi.payablesTitle}
               </CardTitle>
               <CardDescription>
-                {t.reportsUi.payablesDesc} {t.reportsCenterUi.agingCurrentBalancesHint}{' '}
-                {t.reportsCenterUi.agingAsOfHint} {t.reportsCenterUi.asOfDate.replace('{date}', asOf)}
-                {asOf !== today ? ` (${t.reportsCenterUi.agingBalancesAsOfToday.replace('{date}', today)})` : ''}
+                {t.reportsUi.payablesDesc}{' '}
+                {pastAsOf
+                  ? (language === 'pt' ? `Saldos em ${asOfLabel}` : `Balances as of ${asOfLabel}`)
+                  : `${t.reportsCenterUi.snapshotOpenNow}. ${t.reportsCenterUi.agingCurrentBalancesHint}`}{' '}
+                {t.reportsCenterUi.agingAsOfHint}
+                {pastAsOf ? '' : ` ${t.reportsCenterUi.asOfDate.replace('{date}', asOfLabel)}`}
               </CardDescription>
             </div>
             <Button variant="outline" onClick={handleExport}>

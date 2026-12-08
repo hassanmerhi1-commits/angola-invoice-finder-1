@@ -5,7 +5,6 @@ const db = require('../db');
 const {
   coalesceActiveNotZero,
   coalesceMainTruthy,
-  sqlScalarMax,
   emptyBranchIdClause,
   catalogBranchScopeClause,
   headOfficeBranchWhere,
@@ -19,9 +18,9 @@ const {
   shouldPreserveExistingTaxRate,
   taxCodeForRate,
 } = require('../taxDefaults');
-const { checkOptimisticLock } = require('../middleware/security');
 const { requirePermission } = require('../middleware/requirePermission');
-const { attachUserBranchScope, resolveListBranchId, normalizeRequestedBranchId } = require('../middleware/branchScope');
+const { attachUserBranchScope, resolveListBranchId, normalizeRequestedBranchId, isForeignBranch } = require('../middleware/branchScope');
+const { userHasPermission } = require('../lib/rolePermissions');
 const {
   findProductBySkuAndBranch,
   isUniqueSkuBranchError,
@@ -186,13 +185,13 @@ async function resolveStoredBranchIdForCreate(branchId) {
   return uuid || null;
 }
 
-async function findExistingProductForUpsert({ sku, name, branchId }) {
+async function findExistingProductForUpsert({ sku, name, branchId }, q = db) {
   const skuTrim = String(sku || '').trim();
   const nameTrim = String(name || '').trim();
   const storedBranchId = await resolveStoredBranchId(branchId);
 
   if (skuTrim) {
-    const bySku = await findExistingProductBySku(skuTrim, storedBranchId ?? branchId);
+    const bySku = await findExistingProductBySku(skuTrim, storedBranchId ?? branchId, q);
     if (bySku) return { id: bySku, matchedBy: 'sku' };
     // Typed SKU not found — never fall back to name match (that steals the new
     // code onto an old row and makes Inventory look like the product was never created).
@@ -201,7 +200,7 @@ async function findExistingProductForUpsert({ sku, name, branchId }) {
 
   // Name match only when SKU is empty / auto — used for Adjust In style upserts.
   if (nameTrim) {
-    const byName = await findExistingProductByName(nameTrim, storedBranchId ?? branchId);
+    const byName = await findExistingProductByName(nameTrim, storedBranchId ?? branchId, q);
     if (byName?.id) return { id: byName.id, matchedBy: 'name', existingSku: byName.sku };
   }
 
@@ -256,12 +255,12 @@ function dedupeProductsBySku(rows, branchId, mainBranchIds = []) {
   return merged;
 }
 
-async function findExistingProductBySku(skuTrim, resolvedBranchId) {
-  const row = await findProductBySkuAndBranch(db, skuTrim, resolvedBranchId);
+async function findExistingProductBySku(skuTrim, resolvedBranchId, q = db) {
+  const row = await findProductBySkuAndBranch(q, skuTrim, resolvedBranchId);
   return row?.id || null;
 }
 
-async function findExistingProductByName(nameTrim, resolvedBranchId) {
+async function findExistingProductByName(nameTrim, resolvedBranchId, q = db) {
   const mainBranchIds = await loadMainBranchIds();
   if (isCatalogBranchScope(resolvedBranchId, mainBranchIds)) {
     const params = [nameTrim];
@@ -280,11 +279,11 @@ async function findExistingProductByName(nameTrim, resolvedBranchId) {
       ORDER BY CASE WHEN ${emptyBranchIdClause(db, 'branch_id')} THEN 0 ELSE 1 END,
                created_at ASC
       LIMIT 1`;
-    const result = await db.query(sql, params);
+    const result = await q.query(sql, params);
     return result.rows[0] || null;
   }
 
-  const result = await db.query(
+  const result = await q.query(
     `SELECT id, sku FROM products
      WHERE ${coalesceActiveNotZero(db, 'is_active')}
        AND LOWER(TRIM(COALESCE(name, ''))) = LOWER($1)
@@ -294,6 +293,179 @@ async function findExistingProductByName(nameTrim, resolvedBranchId) {
     [nameTrim, resolvedBranchId],
   );
   return result.rows[0] || null;
+}
+
+function callerHasPriceEdit(req) {
+  const user = req.user;
+  if (!user) return false;
+  return userHasPermission(user.role, user.permissionOverrides, 'price_edit');
+}
+
+function httpFail(status, payload) {
+  const body = typeof payload === 'string' ? { error: payload } : payload;
+  const err = new Error(body.error || 'Request failed');
+  err.status = status;
+  err.payload = body;
+  return err;
+}
+
+function flagTrue(value) {
+  return value === true || value === 'true' || value === 1 || value === '1';
+}
+
+/** Branch-locked users do not own the catalog row (branch_id NULL) or another filial's row. */
+function rowOutsideCallerBranch(scope, branchId) {
+  if (!scope?.forceBranchId) return false;
+  if (branchId == null || String(branchId).trim() === '') return true;
+  return isForeignBranch(scope, branchId);
+}
+
+function rejectNegativePrices(pairs) {
+  for (const [label, value] of pairs) {
+    if (value == null || value === '') continue;
+    const n = Number(value);
+    if (Number.isFinite(n) && n < 0) return `${label} não pode ser negativo.`;
+  }
+  return null;
+}
+
+function moneyDiffers(next, prev) {
+  const n = Number(next);
+  const p = Number(prev);
+  if (!Number.isFinite(n)) return false;
+  return Math.abs(n - (Number.isFinite(p) ? p : 0)) > 0.0001;
+}
+
+function nonzeroPriceOrCost(values) {
+  return values.some((value) => {
+    if (value == null || value === '') return false;
+    const n = Number(value);
+    return Number.isFinite(n) && Math.abs(n) > 0.0001;
+  });
+}
+
+/** Explicit 0/null/'' clears a tier. A missing key keeps the stored value. */
+function tierValueFromBody(body, key, existingValue) {
+  if (!body || !Object.prototype.hasOwnProperty.call(body, key)) return existingValue;
+  const raw = body[key];
+  if (raw == null || raw === '' || Number(raw) === 0) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : existingValue;
+}
+
+function activeFlagFromBody(isActive, existing) {
+  if (isActive === undefined || isActive === null) return existing;
+  const off = isActive === false || isActive === 0 || isActive === '0' || isActive === 'false';
+  if (db.engine === 'postgres') return !off;
+  return off ? 0 : 1;
+}
+
+function fieldPresent(obj, keys) {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const value = obj[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
+    return value;
+  }
+  return undefined;
+}
+
+async function withDbTx(fn) {
+  if (db.engine === 'postgres' && db.pool) {
+    const client = await db.pool.connect();
+    const query = async (text, params) => {
+      const result = await client.query(text, params);
+      return { rows: result.rows || [], rowCount: result.rowCount || 0 };
+    };
+    try {
+      await client.query('BEGIN');
+      const result = await fn({ query });
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* already aborted */ }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  await db.query('BEGIN');
+  try {
+    const result = await fn(db);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await db.query('ROLLBACK'); } catch (_) { /* already aborted */ }
+    throw error;
+  }
+}
+
+async function skuClashInBranch(q, sku, branchId, exceptId) {
+  const skuTrim = String(sku || '').trim();
+  if (!skuTrim) return null;
+  const params = [skuTrim];
+  let branchSql;
+  if (branchId == null || String(branchId).trim() === '') {
+    branchSql = emptyBranchIdClause(db, 'branch_id');
+  } else {
+    params.push(branchId);
+    branchSql = `branch_id = $${params.length}`;
+  }
+  let exceptSql = '';
+  if (exceptId) {
+    params.push(exceptId);
+    exceptSql = `AND id <> $${params.length}`;
+  }
+  const result = await q.query(
+    `SELECT id FROM products
+     WHERE ${coalesceActiveNotZero(db, 'is_active')}
+       AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER(TRIM($1))
+       AND ${branchSql}
+       ${exceptSql}
+     LIMIT 1`,
+    params,
+  );
+  return result.rows[0] || null;
+}
+
+async function barcodeClashOtherSku(q, barcode, sku) {
+  const code = String(barcode || '').trim();
+  if (!code) return null;
+  const skuKey = canonicalSkuString(sku).toLowerCase();
+  const result = await q.query(
+    `SELECT id, sku FROM products
+     WHERE ${coalesceActiveNotZero(db, 'is_active')}
+       AND LOWER(TRIM(COALESCE(barcode, ''))) = LOWER($1)
+       AND ${sqlMovementSkuKey('products')} <> $2
+     LIMIT 1`,
+    [code, skuKey],
+  );
+  return result.rows[0] || null;
+}
+
+const FOREIGN_PRODUCT_MSG = 'Este produto pertence à sede/outra filial; crie a linha da filial primeiro';
+const PRICE_PERMISSION_MSG = 'Sem permissão para alterar preço, custo ou IVA.';
+
+async function rejectForeignProductIds(req, ids) {
+  if (req.branchScope?.canUseConsolidated) return null;
+  const branchLock = req.branchScope?.forceBranchId;
+  if (!branchLock) return 'Sem filial atribuída para actualizar preços.';
+  const unique = [...new Set((ids || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  if (unique.length === 0) return null;
+  const idExpr = db.engine === 'postgres' ? 'id::text' : 'CAST(id AS TEXT)';
+  const ph = unique.map((_, i) => `$${i + 1}`).join(', ');
+  const result = await db.query(
+    `SELECT ${idExpr} AS id, branch_id FROM products WHERE ${idExpr} IN (${ph})`,
+    unique,
+  );
+  const byId = new Map((result.rows || []).map((row) => [String(row.id), row]));
+  for (const id of unique) {
+    const row = byId.get(id);
+    if (!row || rowOutsideCallerBranch(req.branchScope, row.branch_id)) return FOREIGN_PRODUCT_MSG;
+  }
+  return null;
 }
 
 /** Fast grid list: products.stock only (no per-row movement aggregation). */
@@ -312,7 +484,7 @@ function branchListStockSql(lightList) {
                 INNER JOIN products pm ON pm.id = sm.product_id
                 WHERE sm.warehouse_id = $1
                   AND LOWER(TRIM(COALESCE(pm.sku, ''))) = LOWER(TRIM(p.sku))
-              ) THEN ${sqlScalarMax(db, '0', `COALESCE((
+              ) THEN COALESCE((
                 SELECT SUM(
                   CASE
                     WHEN sm.movement_type = 'IN' THEN sm.quantity
@@ -324,7 +496,7 @@ function branchListStockSql(lightList) {
                 INNER JOIN products pm ON pm.id = sm.product_id
                 WHERE sm.warehouse_id = $1
                   AND LOWER(TRIM(COALESCE(pm.sku, ''))) = LOWER(TRIM(p.sku))
-              ), 0)`)}
+              ), 0)
               WHEN bp.id IS NOT NULL THEN COALESCE(bp.stock, 0)
               WHEN p.branch_id = $1 THEN COALESCE(p.stock, 0)
               ELSE 0
@@ -454,22 +626,13 @@ function sqlStockBySkuCte() {
     stock_by_sku AS (
       SELECT
         ${skuKey} AS sku_key,
-        CASE
-          WHEN COALESCE(SUM(
-            CASE
-              WHEN sm.movement_type = 'IN' THEN sm.quantity
-              WHEN sm.movement_type = 'OUT' THEN -sm.quantity
-              ELSE 0
-            END
-          ), 0) < 0 THEN 0
-          ELSE COALESCE(SUM(
-            CASE
-              WHEN sm.movement_type = 'IN' THEN sm.quantity
-              WHEN sm.movement_type = 'OUT' THEN -sm.quantity
-              ELSE 0
-            END
-          ), 0)
-        END AS ledger_stock
+        COALESCE(SUM(
+          CASE
+            WHEN sm.movement_type = 'IN' THEN sm.quantity
+            WHEN sm.movement_type = 'OUT' THEN -sm.quantity
+            ELSE 0
+          END
+        ), 0) AS ledger_stock
       FROM stock_movements sm
       INNER JOIN products pm ON pm.id = sm.product_id
       WHERE sm.warehouse_id = $1
@@ -497,15 +660,9 @@ function sqlHideCatalogWhenFilialHasSameSku() {
 function sqlGridStockExpr(alias = 'p', warehouseBranchParam = '$1') {
   return `CASE
             WHEN ${alias}.branch_id = ${warehouseBranchParam} THEN
-              CASE
-                WHEN COALESCE(sbs.ledger_stock, ${alias}.stock, 0) < 0 THEN 0
-                ELSE COALESCE(sbs.ledger_stock, ${alias}.stock, 0)
-              END
+              COALESCE(sbs.ledger_stock, ${alias}.stock, 0)
             ELSE
-              CASE
-                WHEN COALESCE(sbs.ledger_stock, 0) < 0 THEN 0
-                ELSE COALESCE(sbs.ledger_stock, 0)
-              END
+              COALESCE(sbs.ledger_stock, 0)
           END`;
 }
 
@@ -592,7 +749,7 @@ async function listProductsForBranchInventoryGrid(branchKey) {
           movement_skus AS (
             SELECT sku_key, ledger_stock
             FROM stock_by_sku
-            WHERE ledger_stock > 0.0001
+            WHERE ABS(ledger_stock) > 0.0001
           ),
           wh_products AS (
             SELECT DISTINCT sm.product_id
@@ -710,25 +867,19 @@ function mergeConsolidatedSkuRow(bySku, row, mainBranchIds) {
   });
 }
 
-/** Prefer catalog/HQ rows for consolidated display (not filial duplicates). */
+/**
+ * Prefer the catalog/head-office row, then the newest updated_at.
+ * Raw milliseconds (~1e12) must not outrank the catalog class.
+ */
 function consolidatedDisplayScore(row, mainBranchIds = []) {
-  let score = 0;
   const rowBranch = String(row.branch_id || '').trim();
   const catalogKey = normalizeCatalogBranchKey(row.branch_id, mainBranchIds);
-  // Tie-breakers only — the most recently edited row must win so the grid id matches
-  // where the user actually saved (otherwise HQ/catalog stale 5% beats filial 14%).
-  if (catalogKey === 'catalog' || !rowBranch) score += 1_000;
-  else if (isCatalogBranchScope(rowBranch, mainBranchIds)) score += 900;
-  const sku = String(row.sku || '');
-  if (!/-dup-/i.test(sku)) score += 100;
-  score += taxRatePickScore(row.tax_rate) * 50;
-  score += Math.min(Math.max(Number(row.price) || 0, 0), 500);
-  if (String(row.barcode || '').trim()) score += 10;
+  let catalogRank = 0;
+  if (catalogKey === 'catalog' || !rowBranch) catalogRank = 2;
+  else if (isCatalogBranchScope(rowBranch, mainBranchIds)) catalogRank = 1;
   const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-  if (Number.isFinite(updatedMs) && updatedMs > 0) {
-    score += Math.floor(updatedMs / 100_000);
-  }
-  return score;
+  const tie = Number.isFinite(updatedMs) && updatedMs > 0 ? updatedMs : 0;
+  return catalogRank * 1e15 + tie;
 }
 
 /**
@@ -759,7 +910,7 @@ async function listInventoryConsolidatedByBranches() {
       )
       SELECT
         sku_key,
-        SUM(CASE WHEN ledger < 0 THEN 0 ELSE ledger END) AS ledger_stock
+        SUM(ledger) AS ledger_stock
       FROM warehouse_sku
       WHERE TRIM(COALESCE(sku_key, '')) != ''
       GROUP BY sku_key
@@ -956,7 +1107,7 @@ async function loadSellingPriceHintsBySku() {
   const bySku = new Map();
 
   const productRows = await db.query(
-    `SELECT ${sqlCanonicalSkuText('p')} AS sku_key, p.price, p.price2
+    `SELECT ${sqlCanonicalSkuText('p')} AS sku_key, p.price
      FROM products p
      WHERE ${productActive('p')}
        AND TRIM(COALESCE(p.sku, '')) != ''`,
@@ -964,10 +1115,10 @@ async function loadSellingPriceHintsBySku() {
   for (const row of productRows.rows || []) {
     const key = String(row.sku_key || '').trim().toLowerCase();
     if (!key) continue;
+    // Price 2 is a tier, never a stand-in for Price 1.
     const best = Math.max(
       Number(bySku.get(key) || 0),
       Number(row.price) || 0,
-      Number(row.price2) || 0,
     );
     if (best > 0) bySku.set(key, best);
   }
@@ -1131,6 +1282,7 @@ async function persistSellingPricesFromHints(priceBySku) {
  * Uses canonical SKU (strips -DUP-…) so filial repair rows stay in sync.
  */
 async function cascadeSkuPricesFromHq(skuRaw, price, price2, price3, price4, opts = {}) {
+  const q = opts.queryable || db;
   const canon = canonicalSkuString(skuRaw).toLowerCase();
   if (!canon) return 0;
   const skuTier = (v) => (Number(v) > 0 ? Number(v) : null);
@@ -1140,7 +1292,7 @@ async function cascadeSkuPricesFromHq(skuRaw, price, price2, price3, price4, opt
   const clearOptOut = opts.includeOverridden
     ? `, price_override = ${db.engine === 'postgres' ? 'false' : '0'}`
     : '';
-  const result = await db.query(
+  const result = await q.query(
     `UPDATE products
      SET price = $1,
          price2 = COALESCE($2, price2),
@@ -1453,6 +1605,254 @@ async function productTransactionCounts(productId) {
   return { movements, sales, total, deletable: total === 0 };
 }
 
+async function applyProductPut(req, id, existing) {
+  const body = req.body || {};
+  const negMsg = rejectNegativePrices([
+    ['Preço', body.price],
+    ['Preço 2', body.price2],
+    ['Preço 3', body.price3],
+    ['Preço 4', body.price4],
+    ['Custo', body.cost],
+  ]);
+  if (negMsg) throw httpFail(400, negMsg);
+
+  return withDbTx(async (q) => {
+    let target = existing;
+    let targetId = id;
+    // A branch view must not move the catalog row (branch_id NULL) or another filial's row.
+    if (rowOutsideCallerBranch(req.branchScope, existing.branch_id)) {
+      const { resolveOrCloneProductForBranch } = require('../transactionEngine');
+      const cloneId = await resolveOrCloneProductForBranch(
+        q,
+        existing,
+        req.branchScope.forceBranchId,
+        { reuseExistingBySku: true },
+      );
+      const reloaded = await q.query('SELECT * FROM products WHERE id = $1', [cloneId]);
+      if (!reloaded.rows[0]) throw httpFail(500, 'Não foi possível criar a linha da filial.');
+      target = reloaded.rows[0];
+      targetId = reloaded.rows[0].id;
+    }
+
+    const {
+      name, sku, barcode, category, price, unit, taxRate,
+      isActive, version, supplierId, supplierName,
+    } = body;
+    const mergedName = name != null && name !== '' ? name : target.name;
+    const mergedSku = sku != null && sku !== '' ? sku : target.sku;
+    const mergedBarcode = mergeProductBarcode(barcode, target.barcode);
+    const mergedCategory = category != null && category !== '' ? category : target.category;
+    const mergedPrice = price != null && price !== '' ? price : target.price;
+    const mergedPrice2 = tierValueFromBody(body, 'price2', target.price2);
+    const mergedPrice3 = tierValueFromBody(body, 'price3', target.price3);
+    const mergedPrice4 = tierValueFromBody(body, 'price4', target.price4);
+    const mergedCost = body.cost != null && body.cost !== '' ? body.cost : target.cost;
+    const mergedUnit = unit != null && unit !== '' ? unit : target.unit;
+    const vatOverrideBody = body.vatOverride ?? body.vat_override;
+    const clientSetsOverride = isTruthyFlag(vatOverrideBody);
+    const forceVatChange = flagTrue(body.forceVatChange) || flagTrue(body.force_vat_change);
+    let mergedTaxRate = taxRate != null && taxRate !== '' ? taxRate : target.tax_rate;
+    if (
+      taxRate != null
+      && taxRate !== ''
+      && shouldPreserveExistingTaxRate(target, taxRate, { clientSetsOverride, forceVatChange })
+    ) {
+      console.warn(
+        `[PRODUCTS] Preserved tax_rate=${target.tax_rate} (ignored incoming ${taxRate}) for ${target.sku || targetId}`,
+      );
+      mergedTaxRate = target.tax_rate;
+    }
+    const mergedIsActive = activeFlagFromBody(isActive, target.is_active);
+    const mergedSupplierId = supplierId != null ? sanitizeUuid(supplierId) : target.supplier_id;
+    const mergedSupplierName = supplierName != null ? supplierName : target.supplier_name;
+
+    const priceTouched = (
+      (price != null && price !== '' && moneyDiffers(price, target.price))
+      || (body.cost != null && body.cost !== '' && moneyDiffers(mergedCost, target.cost))
+      || ['price2', 'price3', 'price4'].some((key) => (
+        Object.prototype.hasOwnProperty.call(body, key)
+        && moneyDiffers(tierValueFromBody(body, key, target[key]), target[key])
+      ))
+      || (taxRate != null && taxRate !== '' && moneyDiffers(mergedTaxRate, target.tax_rate))
+    );
+    if (priceTouched && !callerHasPriceEdit(req)) throw httpFail(403, PRICE_PERMISSION_MSG);
+
+    if (String(mergedSku || '').trim().toLowerCase() !== String(target.sku || '').trim().toLowerCase()) {
+      const skuClash = await skuClashInBranch(q, mergedSku, target.branch_id, targetId);
+      if (skuClash) throw httpFail(409, 'Código já existe');
+    }
+    if (mergedBarcode) {
+      const barcodeClash = await barcodeClashOtherSku(q, mergedBarcode, mergedSku);
+      if (barcodeClash) throw httpFail(409, 'Código de barras já usado por outro produto.');
+    }
+
+    // branch_id stays on the row being saved. Stock stays on the ledger.
+    const setClause = `name=$1, sku=$2, barcode=$3, category=$4, price=$5, cost=$6, stock=stock,
+         unit=$7, tax_rate=$8, branch_id=$9, is_active=$10,
+         price2=$11, price3=$12, price4=$13,
+         supplier_id=$14, supplier_name=$15`;
+    const updateParams = [
+      mergedName, mergedSku, mergedBarcode, mergedCategory, mergedPrice, mergedCost,
+      mergedUnit, mergedTaxRate, target.branch_id, mergedIsActive,
+      mergedPrice2 ?? 0, mergedPrice3 ?? 0, mergedPrice4 ?? 0,
+      mergedSupplierId, mergedSupplierName || null,
+    ];
+    let result;
+    if (version != null && String(targetId) === String(id)) {
+      result = await q.query(
+        `UPDATE products
+         SET ${setClause}, version = version + 1
+         WHERE id=$${updateParams.length + 1} AND version=$${updateParams.length + 2}
+         RETURNING *`,
+        [...updateParams, targetId, version],
+      );
+      if (result.rowCount === 0) {
+        throw httpFail(409, {
+          error: 'Conflict',
+          message: 'Product was modified by another user. Please refresh and try again.',
+          code: 'VERSION_CONFLICT',
+        });
+      }
+    } else {
+      result = await q.query(
+        `UPDATE products
+         SET ${setClause}
+         WHERE id=$${updateParams.length + 1}
+         RETURNING *`,
+        [...updateParams, targetId],
+      );
+      if (result.rowCount === 0) throw httpFail(404, 'Product not found');
+    }
+
+    let updated = result.rows[0];
+    const skuKey = String(updated?.sku || '').trim();
+    const callerIsHq = req.branchScope?.canUseConsolidated === true;
+    // propagatePrices from a branch view must not rewrite the company price list.
+    const shouldCascadePrices = callerIsHq;
+    const overrideBranchOptOuts = callerIsHq;
+
+    if (skuKey) {
+      if (mergedBarcode) {
+        try { await copyBarcodeToSkuSiblings(skuKey, mergedBarcode, targetId, q); } catch (_) { /* optional */ }
+      }
+      const prevTax = Number(target.tax_rate);
+      const nextTax = Number(mergedTaxRate);
+      const taxChanged = Number.isFinite(prevTax) && Number.isFinite(nextTax)
+        && Math.abs(prevTax - nextTax) > 0.0001;
+
+      if (taxChanged && shouldCascadePrices) {
+        const vatTrue = db.engine === 'postgres' ? 'true' : '1';
+        const unlockedOnly = forceVatChange || overrideBranchOptOuts
+          ? ''
+          : `AND COALESCE(vat_override, ${db.engine === 'postgres' ? 'false' : '0'}) != ${vatTrue}`;
+        await q.query(
+          `UPDATE products
+           SET tax_rate = $1, updated_at = CURRENT_TIMESTAMP
+           WHERE ${coalesceActiveNotZero(db, 'is_active')}
+             AND ${sqlMovementSkuKey('products')} = LOWER($2)
+             AND id <> $3
+             ${unlockedOnly}`,
+          [nextTax, canonicalSkuString(skuKey), targetId],
+        );
+        try {
+          await q.query(
+            `UPDATE products
+             SET tax_code = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE ${coalesceActiveNotZero(db, 'is_active')}
+               AND ${sqlMovementSkuKey('products')} = LOWER($2)
+               AND id <> $3
+               ${unlockedOnly}`,
+            [taxCodeForRate(nextTax), canonicalSkuString(skuKey), targetId],
+          );
+        } catch (_) { /* tax_code optional */ }
+        if (forceVatChange || overrideBranchOptOuts) {
+          try {
+            await q.query(
+              `UPDATE products
+               SET vat_override = $1, updated_at = CURRENT_TIMESTAMP
+               WHERE ${coalesceActiveNotZero(db, 'is_active')}
+                 AND ${sqlMovementSkuKey('products')} = LOWER($2)
+                 AND id <> $3`,
+              [db.engine === 'postgres' ? false : 0, canonicalSkuString(skuKey), targetId],
+            );
+          } catch (_) { /* column may be missing until migrate */ }
+        }
+      }
+
+      if (taxChanged) {
+        try {
+          await q.query(
+            `UPDATE products SET tax_code = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+            [taxCodeForRate(nextTax), targetId],
+          );
+        } catch (_) { /* tax_code may be missing */ }
+      }
+
+      let vatFlag;
+      if (taxChanged && shouldCascadePrices) vatFlag = false;
+      else if (taxChanged && !shouldCascadePrices) vatFlag = true;
+      else if (vatOverrideBody !== undefined && vatOverrideBody !== null && vatOverrideBody !== '') {
+        vatFlag = isTruthyFlag(vatOverrideBody);
+      }
+      if (vatFlag !== undefined) {
+        try {
+          await q.query(
+            `UPDATE products SET vat_override = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+            [db.engine === 'postgres' ? vatFlag : (vatFlag ? 1 : 0), targetId],
+          );
+        } catch (_) { /* column may be missing until migrate */ }
+      }
+
+      if (shouldCascadePrices && price != null && price !== '') {
+        await cascadeSkuPricesFromHq(skuKey, price, body.price2, body.price3, body.price4, {
+          includeOverridden: overrideBranchOptOuts,
+          queryable: q,
+        });
+      } else if (!shouldCascadePrices) {
+        const tierChanged = (key) => (
+          Object.prototype.hasOwnProperty.call(body, key)
+          && moneyDiffers(tierValueFromBody(body, key, target[key]), target[key])
+        );
+        const priceChanged = price != null && price !== '' && moneyDiffers(price, target.price);
+        if (priceChanged || tierChanged('price2') || tierChanged('price3') || tierChanged('price4')) {
+          try {
+            await q.query(
+              `UPDATE products
+               SET price_override = ${db.engine === 'postgres' ? 'true' : '1'},
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = $1`,
+              [targetId],
+            );
+            updated.price_override = true;
+          } catch (overrideErr) {
+            console.warn('[PRODUCTS] price_override mark failed:', overrideErr.message);
+          }
+        }
+      }
+
+      const prevCost = Number(target.cost) || 0;
+      const nextCost = Number(mergedCost);
+      if (Number.isFinite(nextCost) && Math.abs(nextCost - prevCost) > 0.0001) {
+        await q.query(
+          `UPDATE products SET last_cost = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+          [prevCost, targetId],
+        );
+        await q.query(
+          `UPDATE products
+           SET last_cost = cost, cost = $1, updated_at = CURRENT_TIMESTAMP
+           WHERE ${coalesceActiveNotZero(db, 'is_active')}
+             AND ${sqlMovementSkuKey('products')} = LOWER($2)
+             AND id <> $3`,
+          [nextCost, canonicalSkuString(skuKey), targetId],
+        );
+      }
+    }
+
+    const fresh = await q.query('SELECT * FROM products WHERE id = $1', [targetId]);
+    return { before: target, updated: fresh.rows[0] || updated, targetId };
+  });
+}
+
 module.exports = function(broadcastTableRaw) {
   // Every product write here (bulk price/IVA, edit, import, delete) can change any grid.
   const broadcastTable = (table, ...rest) => {
@@ -1544,6 +1944,9 @@ module.exports = function(broadcastTableRaw) {
       if (Object.values(pcts).some((n) => Number.isNaN(n))) {
         return res.status(400).json({ error: 'Percentages must be numbers' });
       }
+      if (Object.values(pcts).some((n) => n != null && (n < 0 || n > 1000))) {
+        return res.status(400).json({ error: 'As percentagens têm de estar entre 0 e 1000.' });
+      }
       const sets = [];
       const params = [];
       let idx = 1;
@@ -1557,9 +1960,23 @@ module.exports = function(broadcastTableRaw) {
       if (sets.length === 0) {
         return res.status(400).json({ error: 'Provide at least one of price2Pct, price3Pct, price4Pct' });
       }
+      const callerIsHq = req.branchScope?.canUseConsolidated === true;
+      const explicitOverride = callerIsHq && (
+        flagTrue(body.includeOverridden) || flagTrue(body.overridePriceOverride)
+      );
+      const where = [`price > 0`, coalesceActiveNotZero(db, 'is_active')];
+      if (!explicitOverride) where.push(priceOverrideIsFalseSql());
+      if (!callerIsHq) {
+        const branchLock = req.branchScope?.forceBranchId;
+        if (!branchLock) {
+          return res.status(403).json({ error: 'Sem filial atribuída para actualizar preços.' });
+        }
+        where.push(`branch_id = $${idx}`);
+        params.push(branchLock);
+      }
       const sql = `UPDATE products
                    SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP
-                   WHERE price > 0 AND ${coalesceActiveNotZero(db, 'is_active')}`;
+                   WHERE ${where.join(' AND ')}`;
       const result = await db.query(sql, params);
       await broadcastTable('products');
       console.log(`[PRODUCTS bulk-tier-pricing] updated=${result.rowCount} pcts=${JSON.stringify(pcts)}`);
@@ -1622,6 +2039,11 @@ module.exports = function(broadcastTableRaw) {
 
       const priceItems = items.filter((it) => it.price != null);
       const costItems = items.filter((it) => it.cost != null && it.sku);
+      const branchLock = callerIsHq ? null : req.branchScope?.forceBranchId;
+      if (!callerIsHq) {
+        const denied = await rejectForeignProductIds(req, priceItems.map((it) => it.id));
+        if (denied) return res.status(403).json({ error: denied });
+      }
 
       if (db.engine === 'postgres') {
         if (priceItems.length > 0) {
@@ -1652,8 +2074,9 @@ module.exports = function(broadcastTableRaw) {
                      price_override = true,
                      updated_at = CURRENT_TIMESTAMP
                  FROM unnest($1::text[], $2::numeric[]) AS v(id, price)
-                 WHERE p.id::text = v.id`,
-                [withId.map((it) => it.id), withId.map((it) => it.price)],
+                 WHERE p.id::text = v.id
+                   AND p.branch_id = $3`,
+                [withId.map((it) => it.id), withId.map((it) => it.price), branchLock],
               );
               priceRows += result.rowCount || 0;
             }
@@ -1686,8 +2109,8 @@ module.exports = function(broadcastTableRaw) {
             const result = await db.query(
               `UPDATE products
                SET price = $1, price_override = 1, updated_at = CURRENT_TIMESTAMP
-               WHERE id = $2`,
-              [it.price, it.id],
+               WHERE id = $2 AND branch_id = $3`,
+              [it.price, it.id, branchLock],
             );
             priceRows += result.rowCount || 0;
           }
@@ -1759,6 +2182,11 @@ module.exports = function(broadcastTableRaw) {
       let taxRows = 0;
       const vatFalse = db.engine === 'postgres' ? 'false' : '0';
       const vatTrue = db.engine === 'postgres' ? 'true' : '1';
+      const branchLock = callerIsHq ? null : req.branchScope?.forceBranchId;
+      if (!callerIsHq) {
+        const denied = await rejectForeignProductIds(req, items.map((it) => it.id));
+        if (denied) return res.status(403).json({ error: denied });
+      }
 
       if (db.engine === 'postgres') {
         if (callerIsHq) {
@@ -1791,11 +2219,13 @@ module.exports = function(broadcastTableRaw) {
                    vat_override = ${vatTrue},
                    updated_at = CURRENT_TIMESTAMP
                FROM unnest($1::text[], $2::numeric[], $3::text[]) AS v(id, tax_rate, tax_code)
-               WHERE p.id::text = v.id`,
+               WHERE p.id::text = v.id
+                 AND p.branch_id = $4`,
               [
                 withId.map((it) => it.id),
                 withId.map((it) => it.taxRate),
                 withId.map((it) => taxCodeForRate(it.taxRate)),
+                branchLock,
               ],
             );
             taxRows += result.rowCount || 0;
@@ -1816,8 +2246,8 @@ module.exports = function(broadcastTableRaw) {
             const result = await db.query(
               `UPDATE products
                SET tax_rate = $1, tax_code = $2, vat_override = ${vatTrue}, updated_at = CURRENT_TIMESTAMP
-               WHERE id = $3`,
-              [it.taxRate, taxCodeForRate(it.taxRate), it.id],
+               WHERE id = $3 AND branch_id = $4`,
+              [it.taxRate, taxCodeForRate(it.taxRate), it.id, branchLock],
             );
             taxRows += result.rowCount || 0;
           }
@@ -2096,6 +2526,22 @@ module.exports = function(broadcastTableRaw) {
       if (!skuTrim) {
         return res.status(400).json({ error: 'Código (SKU) é obrigatório.' });
       }
+      const negMsg = rejectNegativePrices([
+        ['Preço', price],
+        ['Preço 2', price2],
+        ['Preço 3', price3],
+        ['Preço 4', price4],
+        ['Custo', cost],
+      ]);
+      if (negMsg) return res.status(400).json({ error: negMsg });
+      const allowUpsert = flagTrue(req.body?.upsert);
+      const tierArg = (key) => {
+        if (!Object.prototype.hasOwnProperty.call(req.body || {}, key)) return null;
+        const raw = req.body[key];
+        if (raw == null || raw === '' || Number(raw) === 0) return 0;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : null;
+      };
 
       const existing = await findExistingProductForUpsert({
         sku: skuTrim,
@@ -2105,6 +2551,10 @@ module.exports = function(broadcastTableRaw) {
       const storedBranchId = existing?.id
         ? await resolveStoredBranchId(resolvedBranchId)
         : await resolveStoredBranchIdForCreate(resolvedBranchId);
+
+      if (existing?.id && !allowUpsert) {
+        return res.status(409).json({ error: 'Código já existe' });
+      }
 
       if (existing?.id) {
         const canonicalSku =
@@ -2124,7 +2574,7 @@ module.exports = function(broadcastTableRaw) {
           || req.body?.force_vat_change === true;
         let nextTaxRate = hasExplicitTax ? parsedTax : null;
         const beforeRes = await db.query(
-          `SELECT name, sku, barcode, price, cost, stock, tax_rate, vat_override, category, branch_id, is_active
+          `SELECT name, sku, barcode, price, price2, price3, price4, cost, stock, tax_rate, vat_override, category, branch_id, is_active
            FROM products WHERE id = $1 LIMIT 1`,
           [existing.id],
         );
@@ -2143,6 +2593,32 @@ module.exports = function(broadcastTableRaw) {
           );
           nextTaxRate = null;
         }
+        const priceTouched = (
+          (price != null && price !== '' && moneyDiffers(price, beforeRow?.price))
+          || (cost != null && cost !== '' && moneyDiffers(c, beforeRow?.cost))
+          || ['price2', 'price3', 'price4'].some((key) => {
+            const next = tierArg(key);
+            return next != null && moneyDiffers(next, beforeRow?.[key]);
+          })
+          || (nextTaxRate != null && moneyDiffers(nextTaxRate, beforeRow?.tax_rate))
+        );
+        if (priceTouched && !callerHasPriceEdit(req)) {
+          return res.status(403).json({ error: PRICE_PERMISSION_MSG });
+        }
+        if (
+          beforeRow
+          && String(canonicalSku).trim().toLowerCase() !== String(beforeRow.sku || '').trim().toLowerCase()
+        ) {
+          const skuClash = await skuClashInBranch(db, canonicalSku, beforeRow.branch_id, existing.id);
+          if (skuClash) return res.status(409).json({ error: 'Código já existe' });
+        }
+        if (nextBarcode) {
+          const barcodeClash = await barcodeClashOtherSku(db, nextBarcode, canonicalSku);
+          if (barcodeClash) {
+            return res.status(409).json({ error: 'Código de barras já usado por outro produto.' });
+          }
+        }
+        const upsertTiers = [tierArg('price2'), tierArg('price3'), tierArg('price4')];
         const result = await db.query(
           nextTaxRate != null
             ? `UPDATE products
@@ -2150,43 +2626,35 @@ module.exports = function(broadcastTableRaw) {
                    price2 = COALESCE($6, price2),
                    price3 = COALESCE($7, price3),
                    price4 = COALESCE($8, price4),
-                   cost = $9, stock = COALESCE($10, stock), unit = $11, tax_rate = $12, is_active = $13,
-                   branch_id = $14,
-                   supplier_id = $15, supplier_name = $16,
+                   cost = $9, unit = $10, tax_rate = $11, is_active = $12,
+                   supplier_id = $13, supplier_name = $14,
                    last_cost = COALESCE($9, last_cost), avg_cost = COALESCE($9, avg_cost),
                    updated_at = CURRENT_TIMESTAMP
-               WHERE id = $17
+               WHERE id = $15
                RETURNING *`
             : `UPDATE products
                SET name = $1, sku = $2, barcode = $3, category = $4, price = $5,
                    price2 = COALESCE($6, price2),
                    price3 = COALESCE($7, price3),
                    price4 = COALESCE($8, price4),
-                   cost = $9, stock = COALESCE($10, stock), unit = $11, is_active = $12,
-                   branch_id = $13,
-                   supplier_id = $14, supplier_name = $15,
+                   cost = $9, unit = $10, is_active = $11,
+                   supplier_id = $12, supplier_name = $13,
                    last_cost = COALESCE($9, last_cost), avg_cost = COALESCE($9, avg_cost),
                    updated_at = CURRENT_TIMESTAMP
-               WHERE id = $16
+               WHERE id = $14
                RETURNING *`,
           nextTaxRate != null
             ? [
                 name, canonicalSku, nextBarcode, category, price,
-                Number(price2) > 0 ? Number(price2) : null,
-                Number(price3) > 0 ? Number(price3) : null,
-                Number(price4) > 0 ? Number(price4) : null,
-                c, stock ?? null, unit || 'un', nextTaxRate, activeValue,
-                storedBranchId,
+                ...upsertTiers,
+                c, unit || 'un', nextTaxRate, activeValue,
                 sanitizeUuid(supplierId), supplierName || null,
                 existing.id,
               ]
             : [
                 name, canonicalSku, nextBarcode, category, price,
-                Number(price2) > 0 ? Number(price2) : null,
-                Number(price3) > 0 ? Number(price3) : null,
-                Number(price4) > 0 ? Number(price4) : null,
-                c, stock ?? null, unit || 'un', activeValue,
-                storedBranchId,
+                ...upsertTiers,
+                c, unit || 'un', activeValue,
                 sanitizeUuid(supplierId), supplierName || null,
                 existing.id,
               ],
@@ -2259,9 +2727,18 @@ module.exports = function(broadcastTableRaw) {
         });
       }
       const resolvedTaxRate = parsedTax;
+      if (nonzeroPriceOrCost([price, price2, price3, price4, cost]) && !callerHasPriceEdit(req)) {
+        return res.status(403).json({ error: PRICE_PERMISSION_MSG });
+      }
 
       const id = crypto.randomUUID();
       const createBarcode = mergeProductBarcode(barcode, await findBarcodeForSku(skuTrim));
+      if (createBarcode) {
+        const barcodeClash = await barcodeClashOtherSku(db, createBarcode, skuTrim);
+        if (barcodeClash) {
+          return res.status(409).json({ error: 'Código de barras já usado por outro produto.' });
+        }
+      }
       let result;
       try {
         // SQLite expands $10 four times from ONE param — do not pass c,c,c,c in the array.
@@ -2272,7 +2749,7 @@ module.exports = function(broadcastTableRaw) {
           [
             id, name, skuTrim, createBarcode, category, price, price2 || 0, price3 || 0, price4 || 0,
             c,
-            stock || 0, unit || 'un', resolvedTaxRate, storedBranchId, activeValue,
+            0, unit || 'un', resolvedTaxRate, storedBranchId, activeValue,
             sanitizeUuid(supplierId), supplierName || null,
           ],
         );
@@ -2301,6 +2778,9 @@ module.exports = function(broadcastTableRaw) {
         }
       } catch (insertErr) {
         if (!isUniqueSkuBranchError(insertErr)) throw insertErr;
+        if (!allowUpsert) {
+          return res.status(409).json({ error: 'Código já existe' });
+        }
         const conflict = await findProductBySkuAndBranch(db, skuTrim, resolvedBranchId);
         if (!conflict?.id) throw insertErr;
         const conflictTaxRes = await db.query(
@@ -2329,6 +2809,7 @@ module.exports = function(broadcastTableRaw) {
           );
           writeConflictTax = false;
         }
+        const conflictTiers = [tierArg('price2'), tierArg('price3'), tierArg('price4')];
         result = await db.query(
           writeConflictTax
             ? `UPDATE products
@@ -2336,43 +2817,35 @@ module.exports = function(broadcastTableRaw) {
                    price2 = COALESCE($6, price2),
                    price3 = COALESCE($7, price3),
                    price4 = COALESCE($8, price4),
-                   cost = $9, stock = COALESCE($10, stock), unit = $11, tax_rate = $12, is_active = $13,
-                   branch_id = $14,
-                   supplier_id = $15, supplier_name = $16,
+                   cost = $9, unit = $10, tax_rate = $11, is_active = $12,
+                   supplier_id = $13, supplier_name = $14,
                    last_cost = COALESCE($9, last_cost), avg_cost = COALESCE($9, avg_cost),
                    updated_at = CURRENT_TIMESTAMP
-               WHERE id = $17
+               WHERE id = $15
                RETURNING *`
             : `UPDATE products
                SET name = $1, sku = $2, barcode = $3, category = $4, price = $5,
                    price2 = COALESCE($6, price2),
                    price3 = COALESCE($7, price3),
                    price4 = COALESCE($8, price4),
-                   cost = $9, stock = COALESCE($10, stock), unit = $11, is_active = $12,
-                   branch_id = $13,
-                   supplier_id = $14, supplier_name = $15,
+                   cost = $9, unit = $10, is_active = $11,
+                   supplier_id = $12, supplier_name = $13,
                    last_cost = COALESCE($9, last_cost), avg_cost = COALESCE($9, avg_cost),
                    updated_at = CURRENT_TIMESTAMP
-               WHERE id = $16
+               WHERE id = $14
                RETURNING *`,
           writeConflictTax
             ? [
                 name, skuTrim, conflictBarcode, category, price,
-                Number(price2) > 0 ? Number(price2) : null,
-                Number(price3) > 0 ? Number(price3) : null,
-                Number(price4) > 0 ? Number(price4) : null,
-                c, stock ?? null, unit || 'un', conflictTaxRate, activeValue,
-                storedBranchId,
+                ...conflictTiers,
+                c, unit || 'un', conflictTaxRate, activeValue,
                 sanitizeUuid(supplierId), supplierName || null,
                 conflict.id,
               ]
             : [
                 name, skuTrim, conflictBarcode, category, price,
-                Number(price2) > 0 ? Number(price2) : null,
-                Number(price3) > 0 ? Number(price3) : null,
-                Number(price4) > 0 ? Number(price4) : null,
-                c, stock ?? null, unit || 'un', activeValue,
-                storedBranchId,
+                ...conflictTiers,
+                c, unit || 'un', activeValue,
                 sanitizeUuid(supplierId), supplierName || null,
                 conflict.id,
               ],
@@ -2437,249 +2910,14 @@ module.exports = function(broadcastTableRaw) {
         return res.status(404).json({ error: 'Product not found' });
       }
       const existing = existingResult.rows[0];
-      const {
-        name, sku, barcode, category, price, price2, price3, price4, cost, stock, unit, taxRate,
-        branchId, isActive, version, supplierId, supplierName, lastCost, avgCost, preserveStock,
-      } = req.body;
-      const mergedName = name != null && name !== '' ? name : existing.name;
-      const mergedSku = sku != null && sku !== '' ? sku : existing.sku;
-      const mergedBarcode = mergeProductBarcode(barcode, existing.barcode);
-      const mergedCategory = category != null && category !== '' ? category : existing.category;
-      const mergedPrice = price != null && price !== '' ? price : existing.price;
-      // Price tiers 2-4: only overwrite when a positive value is supplied. A 0/blank means
-      // "tier not set" for this request, so keep the stored value instead of wiping it
-      // (purchase/stock/physical-count updates send these as 0).
-      const mergedPrice2 = price2 != null && price2 !== '' && Number(price2) > 0 ? Number(price2) : existing.price2;
-      const mergedPrice3 = price3 != null && price3 !== '' && Number(price3) > 0 ? Number(price3) : existing.price3;
-      const mergedPrice4 = price4 != null && price4 !== '' && Number(price4) > 0 ? Number(price4) : existing.price4;
-      const mergedCost = cost != null && cost !== '' ? cost : existing.cost;
-      const mergedStock = stock != null && stock !== '' ? stock : existing.stock;
-      const mergedUnit = unit != null && unit !== '' ? unit : existing.unit;
-      const vatOverrideBody = req.body?.vatOverride ?? req.body?.vat_override;
-      const clientSetsOverride = isTruthyFlag(vatOverrideBody);
-      const forceVatChange =
-        req.body?.forceVatChange === true
-        || req.body?.forceVatChange === 'true'
-        || req.body?.force_vat_change === true;
-      let mergedTaxRate = taxRate != null && taxRate !== '' ? taxRate : existing.tax_rate;
-      if (
-        taxRate != null
-        && taxRate !== ''
-        && shouldPreserveExistingTaxRate(existing, taxRate, { clientSetsOverride, forceVatChange })
-      ) {
-        console.warn(
-          `[PRODUCTS] Preserved tax_rate=${existing.tax_rate} (ignored incoming ${taxRate}) for ${existing.sku || id}`,
-        );
-        mergedTaxRate = existing.tax_rate;
+      let saved;
+      try {
+        saved = await applyProductPut(req, id, existing);
+      } catch (error) {
+        if (error.status && error.payload) return res.status(error.status).json(error.payload);
+        throw error;
       }
-      const mergedBranchId =
-        resolveProductBranchId(req, branchId) ?? sanitizeUuid(branchId) ?? existing.branch_id;
-      const mergedIsActive = isActive !== false && isActive !== 0 ? 1 : isActive === false || isActive === 0 ? 0 : existing.is_active;
-      const mergedSupplierId = supplierId != null ? sanitizeUuid(supplierId) : existing.supplier_id;
-      const mergedSupplierName = supplierName != null ? supplierName : existing.supplier_name;
-      const keepStock = preserveStock === true || preserveStock === 'true' || preserveStock === 1;
-      const setClause = keepStock
-        ? `name=$1, sku=$2, barcode=$3, category=$4, price=$5, cost=$6, stock=stock,
-           unit=$7, tax_rate=$8, branch_id=$9, is_active=$10,
-           price2=$11, price3=$12, price4=$13,
-           supplier_id=$14, supplier_name=$15,
-           last_cost=COALESCE($16, last_cost), avg_cost=COALESCE($17, avg_cost)`
-        : `name=$1, sku=$2, barcode=$3, category=$4, price=$5, cost=$6, stock=$7,
-           unit=$8, tax_rate=$9, branch_id=$10, is_active=$11,
-           price2=$12, price3=$13, price4=$14,
-           supplier_id=$15, supplier_name=$16,
-           last_cost=COALESCE($17, last_cost), avg_cost=COALESCE($18, avg_cost)`;
-      const updateParams = keepStock
-        ? [mergedName, mergedSku, mergedBarcode, mergedCategory, mergedPrice, mergedCost, mergedUnit, mergedTaxRate,
-           mergedBranchId,
-           mergedIsActive,
-           mergedPrice2 || 0, mergedPrice3 || 0, mergedPrice4 || 0,
-           mergedSupplierId, mergedSupplierName || null,
-           lastCost ?? null, avgCost ?? null]
-        : [mergedName, mergedSku, mergedBarcode, mergedCategory, mergedPrice, mergedCost, mergedStock, mergedUnit, mergedTaxRate,
-           mergedBranchId,
-           mergedIsActive,
-           mergedPrice2 || 0, mergedPrice3 || 0, mergedPrice4 || 0,
-           mergedSupplierId, mergedSupplierName || null,
-           lastCost ?? null, avgCost ?? null];
-      
-      let result;
-      if (version != null) {
-        result = await db.query(
-          `UPDATE products 
-           SET ${setClause},
-               version = version + 1
-           WHERE id=$${updateParams.length + 1} AND version=$${updateParams.length + 2}
-           RETURNING *`,
-          [...updateParams, id, version]
-        );
-        if (!checkOptimisticLock(result, res, 'Product')) return;
-      } else {
-        result = await db.query(
-          `UPDATE products 
-           SET ${setClause}
-           WHERE id=$${updateParams.length + 1}
-           RETURNING *`,
-          [...updateParams, id]
-        );
-        if (result.rowCount === 0) {
-          return res.status(404).json({ error: 'Product not found' });
-        }
-      }
-      
-      const updated = result.rows[0];
-      const skuKey = String(updated?.sku || '').trim();
-      const mainBranchIds = await loadMainBranchIds();
-      const propagatePrices = req.body?.propagatePrices === true || req.body?.propagatePrices === 'true';
-      const productIsHq = isCatalogBranchScope(updated?.branch_id, mainBranchIds);
-      // Who is saving matters more than which row they happened to open. An HQ/Sede user browsing
-      // a filial in Inventory edits that filial's row, and keying off the row alone treated it as
-      // "this branch wants its own price": it silently set price_override, skipped the cascade and
-      // left every other branch on the old number. HQ always sets the company price.
-      const callerIsHq = req.branchScope?.canUseConsolidated === true;
-      const shouldCascadePrices = propagatePrices || productIsHq || callerIsHq;
-      // An HQ save is the final word: it also overwrites rows that previously opted out, and
-      // clears that opt-out, so a stale flag can never make a branch drift again.
-      const overrideBranchOptOuts = propagatePrices || callerIsHq || productIsHq;
-
-      if (skuKey) {
-        if (mergedBarcode) {
-          try { await copyBarcodeToSkuSiblings(skuKey, mergedBarcode, id); } catch (_) { /* optional */ }
-        }
-        const prevTax = Number(existing.tax_rate);
-        // Use the rate actually written (after preserve guard) — never cascade a rejected 5%.
-        const nextTax = Number(mergedTaxRate);
-        const taxChanged =
-          Number.isFinite(prevTax)
-          && Number.isFinite(nextTax)
-          && Math.abs(prevTax - nextTax) > 0.0001;
-
-        // Only HQ / explicit propagate may push IVA to other same-SKU rows.
-        // Do NOT no-op when cascading to 5% — intentional HQ 5% (forceVatChange) must reach
-        // unlocked branches. A deliberate IVA edit in the product form (forceVatChange) also
-        // reaches locked rows: vat_override gets set automatically by purchases and stock
-        // entries, so honouring it here left "IVA still 5%" branches nobody could ever fix.
-        if (taxChanged && shouldCascadePrices) {
-          const vatTrue = db.engine === 'postgres' ? 'true' : '1';
-          const unlockedOnly = forceVatChange || overrideBranchOptOuts
-            ? ''
-            : `AND COALESCE(vat_override, ${db.engine === 'postgres' ? 'false' : '0'}) != ${vatTrue}`;
-          await db.query(
-            `UPDATE products
-             SET tax_rate = $1, updated_at = CURRENT_TIMESTAMP
-             WHERE ${coalesceActiveNotZero(db, 'is_active')}
-               AND ${sqlMovementSkuKey('products')} = LOWER($2)
-               AND id <> $3
-               ${unlockedOnly}`,
-            [nextTax, canonicalSkuString(skuKey), id],
-          );
-          try {
-            await db.query(
-              `UPDATE products
-               SET tax_code = $1, updated_at = CURRENT_TIMESTAMP
-               WHERE ${coalesceActiveNotZero(db, 'is_active')}
-                 AND ${sqlMovementSkuKey('products')} = LOWER($2)
-                 AND id <> $3
-                 ${unlockedOnly}`,
-              [taxCodeForRate(nextTax), canonicalSkuString(skuKey), id],
-            );
-          } catch (_) { /* tax_code optional */ }
-          if (forceVatChange || overrideBranchOptOuts) {
-            // Those rows now carry the HQ rate, so they must follow HQ again — otherwise the
-            // stale lock silently blocks the *next* IVA change.
-            try {
-              await db.query(
-                `UPDATE products
-                 SET vat_override = $1, updated_at = CURRENT_TIMESTAMP
-                 WHERE ${coalesceActiveNotZero(db, 'is_active')}
-                   AND ${sqlMovementSkuKey('products')} = LOWER($2)
-                   AND id <> $3`,
-                [db.engine === 'postgres' ? false : 0, canonicalSkuString(skuKey), id],
-              );
-            } catch (_) { /* column may be missing until migrate */ }
-          }
-        }
-
-        if (taxChanged) {
-          try {
-            await db.query(
-              `UPDATE products SET tax_code = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-              [taxCodeForRate(nextTax), id],
-            );
-          } catch (_) { /* tax_code may be missing */ }
-        }
-
-        // VAT lock: only intentional FILIAL IVA edits lock the row (so HQ can still
-        // cascade to other branches). HQ/Sede saves clear the lock on this row.
-        // Never mass-lock every non-default rate — that blocked Sede→branch IVA forever.
-        let vatFlag;
-        if (taxChanged && shouldCascadePrices) {
-          vatFlag = false;
-        } else if (taxChanged && !shouldCascadePrices) {
-          vatFlag = true;
-        } else if (vatOverrideBody !== undefined && vatOverrideBody !== null && vatOverrideBody !== '') {
-          vatFlag = isTruthyFlag(vatOverrideBody);
-        }
-        if (vatFlag !== undefined) {
-          try {
-            await db.query(
-              `UPDATE products
-               SET vat_override = $1, updated_at = CURRENT_TIMESTAMP
-               WHERE id = $2`,
-              [db.engine === 'postgres' ? vatFlag : (vatFlag ? 1 : 0), id],
-            );
-          } catch (_) { /* column may be missing until migrate */ }
-        }
-        if (price != null && price !== '') {
-          // HQ/Sede: cascade to every row of this canonical SKU (incl. -DUP- siblings).
-          // Filial user: keep the local price and mark the override so HQ cascades skip this row.
-          if (shouldCascadePrices) {
-            await cascadeSkuPricesFromHq(skuKey, price, price2, price3, price4, {
-              includeOverridden: overrideBranchOptOuts,
-            });
-          } else {
-            const prevPrice = Number(existing.price) || 0;
-            const nextPrice = Number(price) || 0;
-            const tierChanged = (a, b) => {
-              const na = Number(a) || 0;
-              const nb = Number(b) || 0;
-              return Math.abs(na - nb) > 0.0001;
-            };
-            if (
-              tierChanged(prevPrice, nextPrice)
-              || (price2 != null && tierChanged(existing.price2, price2))
-              || (price3 != null && tierChanged(existing.price3, price3))
-              || (price4 != null && tierChanged(existing.price4, price4))
-            ) {
-              try {
-                await db.query(
-                  `UPDATE products
-                   SET price_override = ${db.engine === 'postgres' ? 'true' : '1'},
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = $1`,
-                  [id],
-                );
-                updated.price_override = true;
-              } catch (overrideErr) {
-                console.warn('[PRODUCTS] price_override mark failed:', overrideErr.message);
-              }
-            }
-          }
-        }
-        const costVal = cost != null && cost !== '' ? Number(cost) : null;
-        if (costVal != null && !Number.isNaN(costVal)) {
-          const lastVal = lastCost != null && lastCost !== '' ? Number(lastCost) : costVal;
-          const avgVal = avgCost != null && avgCost !== '' ? Number(avgCost) : costVal;
-          await db.query(
-            `UPDATE products
-             SET cost = $1, last_cost = $2, avg_cost = $3, updated_at = CURRENT_TIMESTAMP
-             WHERE ${coalesceActiveNotZero(db, 'is_active')}
-               AND ${sqlMovementSkuKey('products')} = LOWER($4)`,
-            [costVal, lastVal, avgVal, canonicalSkuString(skuKey)],
-          );
-        }
-      }
-
+      const updated = saved.updated;
       invalidateSellingHintsCache();
       await broadcastTable('products');
       const productAuditSnapshot = (row) => ({
@@ -2696,11 +2934,11 @@ module.exports = function(broadcastTableRaw) {
       });
       auditErpSafe(req, {
         table: 'products',
-        id,
+        id: saved.targetId || id,
         action: 'update',
         branchId: updated?.branch_id || undefined,
         description: `Produto actualizado: ${updated?.name || ''} (${updated?.sku || id})`,
-        oldValues: productAuditSnapshot(existing),
+        oldValues: productAuditSnapshot(saved.before || existing),
         newValues: productAuditSnapshot(updated),
       });
       res.json(updated);
@@ -2715,12 +2953,19 @@ module.exports = function(broadcastTableRaw) {
       const id = String(req.params.id || '').trim();
       if (!id) return res.status(400).json({ error: 'Product id is required' });
       const existing = await db.query(
-        'SELECT id, sku, barcode FROM products WHERE id = $1',
+        'SELECT id, sku, barcode, branch_id FROM products WHERE id = $1',
         [id],
       );
       if (!existing.rows[0]) return res.status(404).json({ error: 'Product not found' });
+      if (rowOutsideCallerBranch(req.branchScope, existing.rows[0].branch_id)) {
+        return res.status(403).json({ error: FOREIGN_PRODUCT_MSG });
+      }
       const next = mergeProductBarcode(req.body?.barcode, existing.rows[0].barcode);
       if (!next) return res.status(400).json({ error: 'Barcode is required' });
+      const barcodeClash = await barcodeClashOtherSku(db, next, existing.rows[0].sku);
+      if (barcodeClash) {
+        return res.status(409).json({ error: 'Código de barras já usado por outro produto.' });
+      }
       const result = await db.query(
         `UPDATE products
          SET barcode = $1, updated_at = CURRENT_TIMESTAMP
@@ -2747,18 +2992,34 @@ module.exports = function(broadcastTableRaw) {
     });
   });
 
-  // Batch import products (SQLite + PostgreSQL)
+  // Batch import products (SQLite + PostgreSQL). One transaction; a bad row rolls back only itself.
   router.post('/batch', requirePermission('inventory_import', 'inventory_create'), async (req, res) => {
     try {
       const { products: productList } = req.body;
       if (!Array.isArray(productList) || productList.length === 0) {
         return res.status(400).json({ error: 'products array is required' });
       }
+      const batchInsertOnly = flagTrue(req.body?.insertOnly);
 
+      const counts = await withDbTx(async (q) => {
       let inserted = 0;
       let updated = 0;
+      let skipped = 0;
       let failed = 0;
       const errors = [];
+
+      const inSavepoint = async (fn) => {
+        await q.query('SAVEPOINT batch_row');
+        try {
+          const result = await fn();
+          await q.query('RELEASE SAVEPOINT batch_row');
+          return result;
+        } catch (err) {
+          try { await q.query('ROLLBACK TO SAVEPOINT batch_row'); } catch (_) { /* aborted */ }
+          try { await q.query('RELEASE SAVEPOINT batch_row'); } catch (_) { /* already gone */ }
+          throw err;
+        }
+      };
 
       for (const p of productList) {
         const rawSku = String(p?.sku ?? p?.codigo ?? p?.code ?? '').trim();
@@ -2769,9 +3030,7 @@ module.exports = function(broadcastTableRaw) {
           errors.push({ sku: rawSku || rawName || '?', error: 'Sem filial atribuída' });
           continue;
         }
-        const cost = Number(p.cost) || 0;
-        const stock = Number(p.stock ?? p.quantidade) || 0;
-        const activeInt = p.isActive !== false ? 1 : 0;
+        const itemInsertOnly = batchInsertOnly || flagTrue(p.insertOnly);
 
         let sku = rawSku;
         let existingId = null;
@@ -2782,7 +3041,7 @@ module.exports = function(broadcastTableRaw) {
             sku: rawSku,
             name: rawName,
             branchId,
-          });
+          }, q);
         }
 
         if (existingMatch?.id) {
@@ -2803,89 +3062,109 @@ module.exports = function(broadcastTableRaw) {
         const storedBranchId = await resolveStoredBranchId(branchId);
 
         try {
+          const outcome = await inSavepoint(async () => {
+          if (existingId && itemInsertOnly) return 'skipped';
           if (existingId) {
-            // Preserve stored IVA unless the import row explicitly includes taxRate/iva.
-            // Code-only sheets (CODIGOS.xls) used to wipe 14%/7%/0% back to default 5%.
-            const rawIva = p.taxRate ?? p.iva ?? p.tax_rate;
-            const hasExplicitIva =
-              rawIva !== undefined && rawIva !== null && String(rawIva).trim() !== '';
-            let importTaxRate = hasExplicitIva ? normalizeTaxRate(rawIva) : null;
-            const existingRow = await db.query(
-              `SELECT tax_rate, vat_override, barcode FROM products WHERE id = $1 LIMIT 1`,
+            const existingRow = await q.query(
+              `SELECT id, sku, barcode, category, price, cost, tax_rate, vat_override, is_active, branch_id
+               FROM products WHERE id = $1 LIMIT 1`,
               [existingId],
             );
             const er = existingRow.rows?.[0];
-            const importBarcode = mergeProductBarcode(p.barcode, er?.barcode);
-            if (
-              hasExplicitIva
-              && existingId
-              && importTaxRate != null
-              && er
-              && shouldPreserveExistingTaxRate(er, importTaxRate, {
-                // Explicit IVA column in the sheet = intentional change.
-                clientSetsOverride: true,
-              })
-            ) {
-              importTaxRate = null; // keep stored IVA
-            }
-            const upd = importTaxRate != null
-              ? await db.query(
-                  `UPDATE products
-                   SET name = $1, sku = $2, barcode = $3, category = $4, price = $5, cost = $6,
-                       stock = $7, unit = $8, tax_rate = $9, branch_id = $10,
-                       supplier_id = $11, supplier_name = $12, is_active = $13,
-                       last_cost = COALESCE($6, last_cost), avg_cost = COALESCE($6, avg_cost),
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = $14`,
-                  [
-                    name,
-                    sku,
-                    importBarcode,
-                    p.category || 'GERAL',
-                    Number(p.price) || 0,
-                    cost,
-                    stock,
-                    String(p.unit || p.unidade || 'UN'),
-                    importTaxRate,
-                    storedBranchId,
-                    sanitizeUuid(p.supplierId),
-                    p.supplierName || null,
-                    activeInt,
-                    existingId,
-                  ],
-                )
-              : await db.query(
-                  `UPDATE products
-                   SET name = $1, sku = $2, barcode = $3, category = $4, price = $5, cost = $6,
-                       stock = $7, unit = $8, branch_id = $9,
-                       supplier_id = $10, supplier_name = $11, is_active = $12,
-                       last_cost = COALESCE($6, last_cost), avg_cost = COALESCE($6, avg_cost),
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = $13`,
-                  [
-                    name,
-                    sku,
-                    importBarcode,
-                    p.category || 'GERAL',
-                    Number(p.price) || 0,
-                    cost,
-                    stock,
-                    String(p.unit || p.unidade || 'UN'),
-                    storedBranchId,
-                    sanitizeUuid(p.supplierId),
-                    p.supplierName || null,
-                    activeInt,
-                    existingId,
-                  ],
-                );
-            if (upd.rowCount > 0) {
-              updated++;
-              if (importBarcode) {
-                try { await copyBarcodeToSkuSiblings(sku, importBarcode, existingId); } catch (_) { /* optional */ }
+            if (!er) return 'missing';
+            const sets = [];
+            const params = [];
+            const add = (col, val) => {
+              params.push(val);
+              sets.push(`${col} = $${params.length}`);
+            };
+            const nameRaw = fieldPresent(p, ['name', 'descricao', 'description', 'designacao']);
+            if (nameRaw !== undefined) add('name', String(nameRaw).trim());
+            const skuRaw = fieldPresent(p, ['sku', 'codigo', 'code']);
+            if (skuRaw !== undefined) {
+              const nextSku = String(skuRaw).trim();
+              if (nextSku && nextSku.toLowerCase() !== String(er.sku || '').trim().toLowerCase()) {
+                const clash = await skuClashInBranch(q, nextSku, er.branch_id, existingId);
+                if (clash) throw new Error('Código já existe');
+              }
+              if (nextSku) {
+                sku = nextSku;
+                add('sku', nextSku);
               }
             }
-            // An imported IVA column is not a per-branch lock — see PUT/POST above.
+            if (p.barcode != null && String(p.barcode).trim() !== '') {
+              const importBarcode = mergeProductBarcode(p.barcode, er.barcode);
+              const clash = await barcodeClashOtherSku(q, importBarcode, sku);
+              if (clash) throw new Error('Código de barras já usado por outro produto.');
+              add('barcode', importBarcode);
+            }
+            const categoryRaw = fieldPresent(p, ['category', 'categoria']);
+            if (categoryRaw !== undefined) add('category', String(categoryRaw).trim());
+            const priceRaw = fieldPresent(p, ['price', 'preco']);
+            if (priceRaw !== undefined) {
+              const n = Number(priceRaw);
+              if (!Number.isFinite(n) || n < 0) throw new Error('Preço não pode ser negativo.');
+              add('price', n);
+            }
+            for (const key of ['price2', 'price3', 'price4']) {
+              if (!Object.prototype.hasOwnProperty.call(p, key)) continue;
+              const raw = p[key];
+              if (raw == null || raw === '') continue;
+              const n = Number(raw);
+              if (!Number.isFinite(n) || n < 0) throw new Error('Preço não pode ser negativo.');
+              add(key, n === 0 ? 0 : n);
+            }
+            const costRaw = fieldPresent(p, ['cost', 'custo']);
+            if (costRaw !== undefined) {
+              const n = Number(costRaw);
+              if (!Number.isFinite(n) || n < 0) throw new Error('Custo não pode ser negativo.');
+              const prevCost = Number(er.cost) || 0;
+              add('cost', n);
+              if (Math.abs(n - prevCost) > 0.0001) add('last_cost', prevCost);
+            }
+            const unitRaw = fieldPresent(p, ['unit', 'unidade']);
+            if (unitRaw !== undefined) add('unit', String(unitRaw).trim() || 'UN');
+            const rawIva = p.taxRate ?? p.iva ?? p.tax_rate;
+            const hasExplicitIva = rawIva !== undefined && rawIva !== null && String(rawIva).trim() !== '';
+            let importTaxRate = hasExplicitIva ? normalizeTaxRate(rawIva) : null;
+            if (
+              hasExplicitIva
+              && importTaxRate != null
+              && er
+              && shouldPreserveExistingTaxRate(er, importTaxRate, { clientSetsOverride: true })
+            ) {
+              importTaxRate = null;
+            }
+            if (importTaxRate != null) add('tax_rate', importTaxRate);
+            if (Object.prototype.hasOwnProperty.call(p, 'isActive') && p.isActive != null) {
+              add('is_active', activeFlagFromBody(p.isActive, er.is_active));
+            }
+            const supplierId = fieldPresent(p, ['supplierId', 'supplier_id']);
+            if (supplierId !== undefined) add('supplier_id', sanitizeUuid(String(supplierId)));
+            const supplierName = fieldPresent(p, ['supplierName', 'supplier_name']);
+            if (supplierName !== undefined) add('supplier_name', supplierName);
+            let wroteBarcode = p.barcode != null && String(p.barcode).trim() !== '';
+            if (sets.length > 0) {
+              params.push(existingId);
+              const upd = await q.query(
+                `UPDATE products SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = $${params.length}`,
+                params,
+              );
+              if (!(upd.rowCount > 0)) return 'noop';
+            } else {
+              return 'noop';
+            }
+            if (wroteBarcode) {
+              try { await copyBarcodeToSkuSiblings(sku, mergeProductBarcode(p.barcode, er.barcode), existingId, q); } catch (_) { /* optional */ }
+            }
+            return 'updated';
           } else {
+            const priceRaw = fieldPresent(p, ['price', 'preco']);
+            const costRaw = fieldPresent(p, ['cost', 'custo']);
+            const priceN = priceRaw === undefined ? 0 : Number(priceRaw);
+            const costN = costRaw === undefined ? 0 : Number(costRaw);
+            if (!Number.isFinite(priceN) || priceN < 0) throw new Error('Preço não pode ser negativo.');
+            if (!Number.isFinite(costN) || costN < 0) throw new Error('Custo não pode ser negativo.');
             const { parseTaxRateOrNull, isAllowedVatRate, DEFAULT_VAT_RATE } = require('../taxDefaults');
             const insertRaw = p.taxRate ?? p.iva ?? p.tax_rate;
             const ivaMissing = insertRaw === undefined || insertRaw === null || String(insertRaw).trim() === '';
@@ -2900,28 +3179,29 @@ module.exports = function(broadcastTableRaw) {
               insertRate = DEFAULT_VAT_RATE;
             }
             if (!isAllowedVatRate(insertRate)) {
-              failed++;
-              errors.push({
-                sku,
-                error: 'IVA % tem de ser 0, 5, 7 ou 14. Sem coluna IVA o produto fica a 5%.',
-              });
-              continue;
+              throw new Error('IVA % tem de ser 0, 5, 7 ou 14. Sem coluna IVA o produto fica a 5%.');
             }
             const id = crypto.randomUUID();
-            const insertBarcode = mergeProductBarcode(p.barcode, await findBarcodeForSku(sku));
-            const ins = await db.query(
+            const insertBarcode = mergeProductBarcode(p.barcode, await findBarcodeForSku(sku, q));
+            if (insertBarcode) {
+              const clash = await barcodeClashOtherSku(q, insertBarcode, sku);
+              if (clash) throw new Error('Código de barras já usado por outro produto.');
+            }
+            const categoryRaw = fieldPresent(p, ['category', 'categoria']);
+            const unitRaw = fieldPresent(p, ['unit', 'unidade']);
+            const activeInt = p.isActive === false ? (db.engine === 'postgres' ? false : 0) : (db.engine === 'postgres' ? true : 1);
+            const ins = await q.query(
               `INSERT INTO products (id, name, sku, barcode, category, price, price2, price3, price4, cost, first_cost, last_cost, avg_cost, stock, unit, tax_rate, branch_id, is_active, supplier_id, supplier_name)
-               VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $7, $7, $7, $8, $9, $10, $11, $12, $13, $14)`,
+               VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $7, $7, $7, 0, $8, $9, $10, $11, $12, $13)`,
               [
                 id,
                 name,
                 sku,
                 insertBarcode,
-                p.category || 'GERAL',
-                Number(p.price) || 0,
-                cost,
-                stock,
-                String(p.unit || p.unidade || 'UN'),
+                categoryRaw !== undefined ? String(categoryRaw).trim() : 'GERAL',
+                priceN,
+                costN,
+                unitRaw !== undefined ? String(unitRaw).trim() : 'UN',
                 insertRate,
                 storedBranchId,
                 activeInt,
@@ -2929,10 +3209,13 @@ module.exports = function(broadcastTableRaw) {
                 p.supplierName || null,
               ],
             );
-            if (ins.rowCount > 0) {
-              inserted++;
-            }
+            if (!(ins.rowCount > 0)) return 'noop';
+            return 'inserted';
           }
+          });
+          if (outcome === 'skipped') skipped += 1;
+          else if (outcome === 'updated') updated += 1;
+          else if (outcome === 'inserted') inserted += 1;
         } catch (err) {
           failed++;
           const rowError = err?.message || String(err);
@@ -2941,16 +3224,20 @@ module.exports = function(broadcastTableRaw) {
         }
       }
 
-      console.log(`[PRODUCTS IMPORT] inserted=${inserted} updated=${updated} failed=${failed}`);
+      return { inserted, updated, skipped, failed, errors };
+      });
+
+      const { inserted, updated, skipped, failed, errors } = counts;
+      console.log(`[PRODUCTS IMPORT] inserted=${inserted} updated=${updated} skipped=${skipped} failed=${failed}`);
       await broadcastTable('products');
       auditErpSafe(req, {
         table: 'products',
         id: null,
         action: 'import',
-        description: `Importação de produtos: +${inserted} / ~${updated} / fail ${failed}`,
-        newValues: { inserted, updated, failed },
+        description: `Importação de produtos: +${inserted} / ~${updated} / skip ${skipped} / fail ${failed}`,
+        newValues: { inserted, updated, skipped, failed },
       });
-      res.status(201).json({ imported: inserted, updated, failed, errors: errors.slice(0, 50) });
+      res.status(201).json({ imported: inserted, updated, skipped, failed, errors: errors.slice(0, 50) });
     } catch (error) {
       console.error('[PRODUCTS BATCH ERROR]', error);
       res.status(500).json({ error: 'Failed to batch import products' });
@@ -2961,6 +3248,11 @@ module.exports = function(broadcastTableRaw) {
   router.delete('/:id', requirePermission('inventory_delete', 'admin_settings'), async (req, res) => {
     try {
       const { id } = req.params;
+      const owner = await db.query('SELECT id, branch_id FROM products WHERE id = $1', [id]);
+      if (!owner.rows[0]) return res.status(404).json({ error: 'Product not found' });
+      if (rowOutsideCallerBranch(req.branchScope, owner.rows[0].branch_id)) {
+        return res.status(403).json({ error: FOREIGN_PRODUCT_MSG });
+      }
       const counts = await productTransactionCounts(id);
       if (!counts.deletable) {
         return res.status(409).json({

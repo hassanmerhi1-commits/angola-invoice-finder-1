@@ -18,7 +18,12 @@ const {
 } = require('./transactionEngine');
 const { ensureCreditNoteRestoreStockColumn } = require('./lib/ensurePhaseSchema');
 const { resolveBranchRow } = require('./lib/branchIdMatch');
-const { isCashPaymentMethod, recordCashRefundOnOpenSession } = require('./lib/caixaCashRefund');
+const {
+  isCashPaymentMethod,
+  planMixedCashRefund,
+  priorCreditNotesTotal,
+  recordCashRefundOnOpenSession,
+} = require('./lib/caixaCashRefund');
 const { requireBranchCaixaGlAccountCode, linkOrphanBranchCaixaAccounts } = require('./lib/resolveBranchCaixaGlAccount');
 const {
   resolveRevenueAccountForDocument,
@@ -150,6 +155,72 @@ async function assertCreditNoteWithinInvoice(client, sale, items, noteTotal) {
       `Nota de crédito: valor ${noteTotal} maior que o restante da fatura ${sale.invoice_number} (${roundMoney(Math.max(0, invoiceTotal - priorTotal))})`,
     );
   }
+}
+
+/**
+ * Refund credits for a credit note on a mixed sale. The cash part matches the drawer cap
+ * (planMixedCashRefund); the rest goes back to the card/transfer/cheque accounts the sale debited.
+ * Returns null when the sale has no stored tender breakdown.
+ */
+async function mixedCreditNoteRefundLines(client, sale, total, { noteId, branchId, branchName, branchCode, documentNumber }) {
+  let payments = [];
+  try {
+    const payRes = await client.query(
+      `SELECT method, amount FROM sale_payments WHERE CAST(sale_id AS TEXT) = CAST($1 AS TEXT)`,
+      [sale.id],
+    );
+    payments = payRes.rows || [];
+  } catch (err) {
+    if (/no such table|does not exist|42P01|sale_payments/i.test(String(err.message || ''))) return null;
+    throw err;
+  }
+  if (!payments.length) return null;
+
+  const plan = planMixedCashRefund({
+    requestedAmount: total,
+    payments,
+    change: sale.change,
+    priorCredited: await priorCreditNotesTotal(client.query.bind(client), sale.id, noteId),
+  });
+  const lines = [];
+  const cashAccountCode = plan.netCash > 0.001
+    ? await requireBranchCaixaGlAccountCode(client, {
+      branchId,
+      branchName,
+      branchCode,
+      saleId: sale.id,
+      caixaId: sale.caixa_id || sale.caixaId,
+    })
+    : '';
+  if (plan.cashRefund > 0.001) {
+    lines.push({ accountCode: cashAccountCode, description: `NC ${documentNumber}`, debit: 0, credit: plan.cashRefund });
+  }
+
+  let remaining = plan.nonCashRemainder;
+  if (remaining > 0.001) {
+    const debitRes = await client.query(
+      `SELECT coa.code AS code, jel.debit_amount
+       FROM journal_entries je
+       JOIN journal_entry_lines jel ON jel.journal_entry_id = je.id
+       JOIN chart_of_accounts coa ON coa.id = jel.account_id
+       WHERE je.reference_type = 'sale' AND CAST(je.reference_id AS TEXT) = CAST($1 AS TEXT)
+         AND COALESCE(jel.debit_amount, 0) > 0`,
+      [sale.id],
+    );
+    const skip = new Set(['711', '261', '3452', cashAccountCode]);
+    const nonCash = (debitRes.rows || [])
+      .map((row) => ({ code: String(row.code || '').trim(), amount: roundMoney(row.debit_amount) }))
+      .filter((row) => row.code && !skip.has(row.code) && row.amount > 0)
+      .sort((a, b) => b.amount - a.amount);
+    if (!nonCash.length) return null;
+    for (let i = 0; i < nonCash.length && remaining > 0.001; i += 1) {
+      const isLast = i === nonCash.length - 1;
+      const part = isLast ? remaining : roundMoney(Math.min(remaining, nonCash[i].amount));
+      lines.push({ accountCode: nonCash[i].code, description: `NC ${documentNumber}`, debit: 0, credit: part });
+      remaining = roundMoney(remaining - part);
+    }
+  }
+  return lines.length ? lines : null;
 }
 
 async function processCreditNote(client, data) {
@@ -361,12 +432,19 @@ async function processCreditNote(client, data) {
     const { resolveBankGlForTreasury } = require('./lib/bankGlAccounts');
     refundAccountCode = await resolveBankGlForTreasury(client, { branchId });
   }
-  journalLines.push({
-    accountCode: refundAccountCode,
-    description: `NC ${documentNumber}`,
-    debit: 0,
-    credit: total,
-  });
+  const mixedRefundLines = salePayMethod === 'mixed'
+    ? await mixedCreditNoteRefundLines(client, sale, total, { noteId, branchId, branchName, branchCode, documentNumber })
+    : null;
+  if (mixedRefundLines) {
+    journalLines.push(...mixedRefundLines);
+  } else {
+    journalLines.push({
+      accountCode: refundAccountCode,
+      description: `NC ${documentNumber}`,
+      debit: 0,
+      credit: total,
+    });
+  }
 
   await createJournalEntry(client, {
     description: `Nota de Crédito ${documentNumber}`,
@@ -598,7 +676,7 @@ async function processDebitNote(client, data) {
         customerId,
         orig?.customer_name || customerName || '',
       );
-    } else if (orig && isCashPaymentMethod(orig.payment_method)) {
+    } else if (orig && String(orig.payment_method || '').toLowerCase() === 'cash') {
       debitAccountCode = await requireBranchCaixaGlAccountCode(client, {
         branchId: orig.branch_id || branchId,
         caixaId: null,

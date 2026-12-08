@@ -67,6 +67,8 @@ export interface ApplyStockAdjustParams {
   landingCosts?: number;
   freightSourceAccount?: string;
   freightSourceName?: string;
+  /** Stable id for this document. Reuse it when the same submit is retried. */
+  clientRequestId?: string;
 }
 
 export interface ApplyStockAdjustResult {
@@ -77,6 +79,8 @@ export interface ApplyStockAdjustResult {
   totalValue?: number;
   productUpdates?: StockProductUpdate[];
   pendingSync?: boolean;
+  /** OUT adjustments: products posted with no journal line because cost is 0. */
+  warnings?: string[];
 }
 
 /** Optimistic stock snapshots when city is offline / queued. */
@@ -121,6 +125,7 @@ export async function applyStockAdjustmentLines(
     freightSourceAccount,
     freightSourceName,
     previousStockById,
+    clientRequestId,
   } = params;
 
   const validLines = lines.filter((l) => l.productId && l.quantity > 0);
@@ -145,6 +150,7 @@ export async function applyStockAdjustmentLines(
     landingCosts: landingCosts && landingCosts > 0 ? landingCosts : undefined,
     freightSourceAccount: freightSourceAccount?.trim() || undefined,
     freightSourceName: freightSourceName?.trim() || undefined,
+    clientRequestId,
   });
 
   if ('error' in result && result.error) {
@@ -204,7 +210,7 @@ export async function applyStockAdjustmentLines(
   }
 
   const data = result.data;
-  const movementCount = data?.movementIds?.length ?? 0;
+  const movementCount = data?.movementIds?.length ?? (data?.duplicate ? validLines.length : 0);
   if (movementCount === 0) {
     return {
       applied: 0,
@@ -227,6 +233,11 @@ export async function applyStockAdjustmentLines(
     skipInvalidate: productUpdates.length > 0,
   });
 
+  const rawWarnings = (data as { warnings?: unknown } | undefined)?.warnings;
+  const warnings = Array.isArray(rawWarnings)
+    ? rawWarnings.map((w) => String(w ?? '').trim()).filter(Boolean)
+    : [];
+
   return {
     applied: movementCount,
     errors: [],
@@ -235,5 +246,6 @@ export async function applyStockAdjustmentLines(
     totalValue: data?.totalValue,
     productUpdates,
     pendingSync: data?.pendingSync === true,
+    warnings: warnings.length > 0 ? warnings : undefined,
   };
 }

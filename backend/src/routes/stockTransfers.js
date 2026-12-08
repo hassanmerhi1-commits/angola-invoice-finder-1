@@ -1,7 +1,7 @@
 // Stock Transfers API routes — ALL writes through Transaction Engine
 const express = require('express');
 const db = require('../db');
-const { createStockTransfer, processTransferApprove, processTransferReceive } = require('../transactionEngine');
+const { createStockTransfer, processTransferApprove, processTransferReceive, processTransferCancel } = require('../transactionEngine');
 const { requirePermission } = require('../middleware/requirePermission');
 const { auditErpSafe } = require('../lib/erpAudit');
 const { attachUserBranchScope, resolveListBranchId, applyWriteBranchOverride, isForeignBranch } = require('../middleware/branchScope');
@@ -24,6 +24,7 @@ function mapStockTransferError(error) {
 }
 
 function stockTransferErrorStatus(message) {
+  if (/quantidade recebida inválida/i.test(message)) return 400;
   if (/stock insuficiente|chk_products_stock_nonneg/i.test(message)) return 409;
   return 500;
 }
@@ -199,7 +200,7 @@ module.exports = function(broadcastTable) {
     }
   });
 
-  // CANCEL: pending transfers only
+  // CANCEL: pending (no stock movement) or in-transit (return stock to origin)
   router.post('/:id/cancel', requirePermission('inventory_transfer'), async (req, res) => {
     const client = await db.pool.connect();
     try {
@@ -216,15 +217,10 @@ module.exports = function(broadcastTable) {
       ) {
         throw new Error('Transferência não encontrada');
       }
-      if (String(row.status || '').toLowerCase() !== 'pending') {
-        throw new Error('Só transferências pendentes podem ser canceladas');
-      }
-      await client.query(
-        `UPDATE stock_transfers SET status = 'cancelled' WHERE id = $1`,
-        [req.params.id],
-      );
+      await processTransferCancel(client, req.params.id, req.body?.cancelledBy || req.user?.id);
       await client.query('COMMIT');
       await broadcastTable('stock_transfers');
+      await broadcastTable('products');
       auditErpSafe(req, {
         table: 'stock_transfers',
         id: req.params.id,

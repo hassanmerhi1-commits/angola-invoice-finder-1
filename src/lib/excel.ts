@@ -243,7 +243,7 @@ export async function parseExcelFile(file: File, columnMappings?: ColumnMapping[
               descricao,
               preco: parseFloat(String(getMappedValue('preco') || 0)) || 0,
               custo: parseFloat(String(getMappedValue('custo') || 0)) || 0,
-              quantidade: parseInt(String(getMappedValue('quantidade') || 0), 10) || 0,
+              quantidade: roundStockQuantity(parseSpreadsheetNumber(getMappedValue('quantidade'))),
               unidade: String(getMappedValue('unidade') || 'UN'),
               categoria: String(getMappedValue('categoria') || ''),
               iva: parseSpreadsheetVat(getMappedValue('iva')),
@@ -293,7 +293,7 @@ export async function parseExcelFile(file: File, columnMappings?: ColumnMapping[
             descricao,
             preco: parseFloat(String(findByAliases(['Preço Venda', 'preco', 'Preço', 'Price', 'PVP', 'Preco']) || 0)) || 0,
             custo: parseFloat(String(findByAliases(['Preço Custo', 'custo', 'Cost', 'Custo', 'Preco Custo']) || 0)) || 0,
-            quantidade: parseInt(String(findByAliases(['Quantidade', 'quantidade', 'Stock', 'Qty', 'QTD']) || 0), 10) || 0,
+            quantidade: roundStockQuantity(parseSpreadsheetNumber(findByAliases(['Quantidade', 'quantidade', 'Stock', 'Qty', 'QTD']))),
             unidade: String(findByAliases(['Unidade', 'unidade', 'Unit', 'UN']) || 'UN'),
             categoria: String(findByAliases(['Categoria', 'categoria', 'Category']) || ''),
             iva: parseSpreadsheetVat(findByAliases([
@@ -473,7 +473,7 @@ export function parseSpreadsheetVat(value: unknown): number | null {
   return n;
 }
 
-function parseSpreadsheetNumber(value: unknown): number {
+export function parseSpreadsheetNumber(value: unknown): number {
   if (value === undefined || value === null || value === '') return 0;
   if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
   const raw = String(value).trim().replace(/\s/g, '');
@@ -483,6 +483,31 @@ function parseSpreadsheetNumber(value: unknown): number {
   const normalized = ptStyle ? raw.replace(/\./g, '').replace(',', '.') : raw.replace(/,/g, '');
   const n = parseFloat(normalized);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** Stock quantities keep up to 3 decimal places (KG/L). */
+export function roundStockQuantity(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
+}
+
+/**
+ * Count-sheet / qty field while typing.
+ * null = blank (row not counted). undefined = incomplete (keep the draft).
+ */
+export function parseCountDraft(raw: string): number | null | undefined {
+  const trimmed = String(raw ?? '').trim().replace(/\s/g, '');
+  if (!trimmed) return null;
+  if (trimmed === '-' || trimmed === ',' || trimmed === '.' || trimmed === '-,' || trimmed === '-.') {
+    return undefined;
+  }
+  if (/^-?\d+[.,]$/.test(trimmed)) return undefined;
+  const looksNumeric = /^-?\d+([.,]\d+)?$/.test(trimmed)
+    || /^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(trimmed);
+  if (!looksNumeric) return undefined;
+  const n = parseSpreadsheetNumber(trimmed);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return roundStockQuantity(n);
 }
 
 /** Pick first non-empty cell matching any header alias (exact, normalized, or fuzzy). */
@@ -519,13 +544,16 @@ function isMoneyHeader(header: string): boolean {
   return /(preco|price|pvp|custo|cost|valor|venda|total|unitario)/.test(nk);
 }
 
-/** Quantity column priority: explicit qty → count sheet count/diff → system stock. */
+/**
+ * Quantity column priority: explicit qty, then count/diff.
+ * Negatives stay negative so the row can be rejected. Stock/existência is not a quantity.
+ */
 function pickSpreadsheetQuantity(row: Record<string, unknown>): number {
   const priorityGroups = [
     ['quantidade', 'quantity', 'qty', 'qtd a entrar', 'entrada', 'qtde'],
-    ['contagem', 'count', 'contado', 'contagem fisica', 'contagem física'],
-    ['diff', 'dif', 'diferenca', 'diferença', 'delta'],
-    ['qtd', 'stock', 'existencias', 'existências', 'exist', 'saldo'],
+    ['contagem', 'count', 'contado', 'contagem fisica'],
+    ['diff', 'dif', 'diferenca', 'delta'],
+    ['qtd'],
   ];
 
   for (const group of priorityGroups) {
@@ -534,8 +562,7 @@ function pickSpreadsheetQuantity(row: Record<string, unknown>): number {
       if (isMoneyHeader(key)) continue;
       const nk = normalizeSpreadsheetHeader(key);
       if (group.some((g) => nk === g || nk.startsWith(`${g} `) || nk.endsWith(` ${g}`))) {
-        const n = parseSpreadsheetNumber(val);
-        if (n !== 0) return Math.abs(n);
+        return parseSpreadsheetNumber(val);
       }
     }
   }
@@ -548,9 +575,9 @@ function pickSpreadsheetQuantity(row: Record<string, unknown>): number {
     'Contagem', 'contagem', 'Count', 'count',
     'Diff', 'diff', 'Dif', 'Diferença', 'Diferenca',
     'Qty', 'qty', 'QTD', 'qtd', 'Qtd', 'Qtd.',
-    'Stock', 'stock', 'Exist.', 'Existências',
   ]);
-  return Math.abs(parseSpreadsheetNumber(fallback));
+  if (fallback === undefined || fallback === null || String(fallback).trim() === '') return 0;
+  return parseSpreadsheetNumber(fallback);
 }
 
 function parseStockEntryRow(row: Record<string, unknown>): ExcelStockEntryLine {
@@ -737,6 +764,9 @@ export function validateImportedStockEntryLines(products: ExcelStockEntryLine[])
     if (row.custo < 0) {
       rowErrors.push('Custo não pode ser negativo');
     }
+    if (row.quantidade < 0) {
+      rowErrors.push('Quantidade não pode ser negativa');
+    }
 
     if (rowErrors.length > 0) {
       errors.push({ row: index + 2, errors: rowErrors });
@@ -745,7 +775,7 @@ export function validateImportedStockEntryLines(products: ExcelStockEntryLine[])
         codigo,
         barcode: barcode || undefined,
         descricao: row.descricao,
-        quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 1,
+        quantidade: row.quantidade > 0 ? roundStockQuantity(row.quantidade) : 0,
         custo: Math.max(0, row.custo),
       });
     }

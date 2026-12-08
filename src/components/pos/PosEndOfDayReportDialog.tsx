@@ -29,7 +29,7 @@ import {
   shiftBusinessDate,
   withRecoveredShiftStart,
   selectEndOfDaySales,
-  normalizePosPaymentMethod,
+  shiftPaymentAllocations,
 } from '@/lib/posShiftSales';
 
 interface CaixaGlReconciliation {
@@ -236,8 +236,9 @@ export function PosEndOfDayReportDialog({
       subtotal += sale.subtotal;
       tax += sale.taxAmount;
       total += sale.total;
-      const key = normalizePosPaymentMethod(sale.paymentMethod);
-      byPayment[key] = (byPayment[key] || 0) + sale.total;
+      for (const part of shiftPaymentAllocations(sale)) {
+        byPayment[part.method] = (byPayment[part.method] || 0) + part.amount;
+      }
     }
     const cashRefundsTotal = shiftCashRefunds.reduce((sum, note) => sum + note.total, 0);
     const netCash = (byPayment.cash || 0) - cashRefundsTotal;
@@ -257,6 +258,7 @@ export function PosEndOfDayReportDialog({
     const money = (value: number) => `${value.toLocaleString(locale)} Kz`;
     const row = (label: string, value: string) =>
       `<div class="row"><span class="lbl">${label}</span><span class="amt">${value}</span></div>`;
+    const printCashExpenses = Number(session?.expensesTotal) || 0;
     return `
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>${t.posUi.endOfDayTitle}</title>
@@ -283,6 +285,7 @@ export function PosEndOfDayReportDialog({
     ${row(t.posUi.endOfDaySalesCount, String(totals.count))}
     ${row(t.pos.cash, money(totals.byPayment.cash || 0))}
     ${totals.cashRefundsTotal > 0 ? row(t.posUi.endOfDayCashRefunds.replace('{count}', String(totals.refundCount)), `-${money(totals.cashRefundsTotal)}`) : ''}
+    ${printCashExpenses > 0 ? row(t.posUi.caixa.cashOutExpensesLabel, `-${money(printCashExpenses)}`) : ''}
     ${totals.cashRefundsTotal > 0 ? row(t.posUi.endOfDayNetCash, money(totals.netCash)) : ''}
     ${row(t.pos.card, money(totals.byPayment.card || 0))}
     ${row(t.pos.transfer, money(totals.byPayment.transfer || 0))}
@@ -302,16 +305,16 @@ export function PosEndOfDayReportDialog({
     const opening = session?.openingBalance || 0;
     const cashSales = totals.byPayment.cash || 0;
     const cashRefunds = totals.cashRefundsTotal;
-    const cashExpenses = 0;
+    const cashExpenses = Number(session?.expensesTotal) || 0;
     // Non-sale inflows the session recorded (manual deposits / reforços).
     const sessionSalesCash = Math.min(session?.salesTotal || 0, session?.totalIn || 0);
     const manualIn = Math.max(0, (session?.totalIn || 0) - sessionSalesCash);
     const manualOut = Math.max(
       0,
-      (session?.totalOut || 0) - (session?.expensesTotal || 0) - allCaixaCashRefundsTotal,
+      (session?.totalOut || 0) - cashExpenses - allCaixaCashRefundsTotal,
     );
     const cashIn = cashSales + manualIn;
-    const expected = opening + cashIn - cashRefunds - manualOut;
+    const expected = opening + cashIn - cashRefunds - cashExpenses - manualOut;
     return { opening, cashSales, cashRefunds, cashExpenses, manualIn, manualOut, cashIn, expected };
   }, [session, totals, allCaixaCashRefundsTotal]);
   const expectedCash = drawer.expected;
@@ -442,6 +445,14 @@ export function PosEndOfDayReportDialog({
                   <span className="text-muted-foreground pl-2">{t.posUi.caixa.cashOutRefundsLabel}</span>
                   <span className="text-right font-mono text-amber-700">
                     -{drawer.cashRefunds.toLocaleString(locale)} Kz
+                  </span>
+                </>
+              )}
+              {drawer.cashExpenses > 0 && (
+                <>
+                  <span className="text-muted-foreground pl-2">{t.posUi.caixa.cashOutExpensesLabel}</span>
+                  <span className="text-right font-mono text-amber-700">
+                    -{drawer.cashExpenses.toLocaleString(locale)} Kz
                   </span>
                 </>
               )}

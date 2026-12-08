@@ -1,5 +1,10 @@
+const jwt = require('jsonwebtoken');
 const db = require('../db');
 const { activeFlagWhere } = require('../lib/sqlDialect');
+const { JWT_SECRET } = require('../jwtSecret');
+const { userHasPermission, parsePermissionOverrides } = require('../lib/rolePermissions');
+const { buildBranchScopeFromUser } = require('./branchScope');
+const { isSessionRevoked } = require('../lib/sessionLog');
 
 let clientIngestWarned = false;
 
@@ -73,17 +78,61 @@ async function authenticateClientIngest(req, res, next) {
   }
 
   // Cashier JWT — shop tills often have no NEXOR_CLIENT_SYNC_API_KEY in sync.env.
+  // A valid signature is not enough: the user must still be active, allowed on the
+  // till, and scoped to their branch the same way requireAuth + branchScope do.
   if (token) {
+    let decoded = null;
     try {
-      const jwt = require('jsonwebtoken');
-      const { JWT_SECRET } = require('../jwtSecret');
-      const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded && decoded.userId) {
-        req.syncAuth = { source: 'user-jwt', userId: decoded.userId };
-        return next();
-      }
+      decoded = jwt.verify(token, JWT_SECRET);
     } catch (_) {
-      /* not a user session token */
+      decoded = null;
+    }
+    if (decoded && decoded.userId) {
+      let result;
+      try {
+        result = await db.query(
+          'SELECT id, email, name, role, branch_id, is_active, permissions FROM users WHERE id = $1',
+          [decoded.userId],
+        );
+      } catch (_) {
+        result = await db.query(
+          'SELECT id, email, name, role, branch_id, is_active FROM users WHERE id = $1',
+          [decoded.userId],
+        );
+      }
+      if (!result.rows.length) {
+        return res.status(401).json({ error: 'User not found' });
+      }
+      const user = result.rows[0];
+      const active = user.is_active === true || user.is_active === 1;
+      if (!active) {
+        return res.status(401).json({ error: 'User account is inactive' });
+      }
+      if (decoded.jti && (await isSessionRevoked(decoded.jti))) {
+        return res.status(401).json({ error: 'Session ended. Please sign in again.' });
+      }
+      const overrides = parsePermissionOverrides(user.permissions);
+      if (!userHasPermission(user.role, overrides, 'pos_access')) {
+        return res.status(403).json({ error: 'Permission denied', required: ['pos_access'] });
+      }
+      const scope = await buildBranchScopeFromUser(
+        { id: user.id, role: user.role, branch_id: user.branch_id },
+        { persistFix: false },
+      );
+      if (!scope.canUseConsolidated && !scope.forceBranchId) {
+        return res.status(403).json({ error: 'User has no branch' });
+      }
+      req.syncAuth = {
+        source: 'user-jwt',
+        userId: user.id,
+        name: user.name || '',
+        role: user.role,
+        permissionOverrides: overrides,
+        branchId: scope.branchId || null,
+        isBranchLocked: !!scope.forceBranchId,
+        canUseConsolidated: !!scope.canUseConsolidated,
+      };
+      return next();
     }
   }
 

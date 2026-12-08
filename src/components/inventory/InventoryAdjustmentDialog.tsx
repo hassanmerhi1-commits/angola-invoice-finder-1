@@ -30,6 +30,7 @@ import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import * as XLSX from 'xlsx';
 import { useTranslation } from '@/i18n';
+import { formatSpreadsheetCode, parseCountDraft, roundStockQuantity } from '@/lib/excel';
 import { inventoryFoodCategoryLabel } from '@/lib/inventoryFoodCategories';
 
 interface AdjustmentItem {
@@ -81,6 +82,7 @@ export function InventoryAdjustmentDialog({
   const [notes, setNotes] = useState('');
   const [receiptNumber, setReceiptNumber] = useState('');
   const [adjustments, setAdjustments] = useState<Map<string, number | null>>(new Map());
+  const [countDrafts, setCountDrafts] = useState<Record<string, string>>({});
   const [showOnlyDifferences, setShowOnlyDifferences] = useState(false);
 
   const selectedBranch = useMemo(
@@ -164,13 +166,11 @@ export function InventoryAdjustmentDialog({
   const handlePhysicalCountChange = useCallback((productId: string, value: string) => {
     setAdjustments(prev => {
       const newMap = new Map(prev);
-      if (value === '' || value === null) {
+      const parsed = parseCountDraft(value);
+      if (parsed === null) {
         newMap.delete(productId);
-      } else {
-        const numValue = parseInt(value, 10);
-        if (!isNaN(numValue) && numValue >= 0) {
-          newMap.set(productId, numValue);
-        }
+      } else if (parsed !== undefined) {
+        newMap.set(productId, parsed);
       }
       return newMap;
     });
@@ -256,29 +256,59 @@ export function InventoryAdjustmentDialog({
         const workbook = XLSX.read(data, { type: 'array' });
         const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
         const rawRows = XLSX.utils.sheet_to_json(firstSheet, { header: 1 }) as unknown[][];
+        const foldHeader = (value: string) => value
+          .trim()
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/\p{M}/gu, '')
+          .replace(/\s+/g, ' ');
+        const codeHeaders = new Set(['codigo', 'code', 'sku', 'cod', foldHeader(COL_CODE)]);
+        const countHeaders = new Set([
+          'contagem', 'contagem fisica', 'fisica', 'count', 'qtd contada',
+          foldHeader(COL_PHYSICAL), foldHeader(COL_PHYSICAL_SHORT),
+        ]);
         const headerIdx = rawRows.findIndex((row) => {
-          const cells = (Array.isArray(row) ? row : []).map((cell) => String(cell || '').toLowerCase());
-          return cells.some((cell) => cell === 'código' || cell === 'codigo' || cell === 'code')
-            && cells.some((cell) => cell.includes('contagem') || cell === 'count');
+          const cells = (Array.isArray(row) ? row : []).map((cell) => foldHeader(String(cell || '')));
+          return cells.some((cell) => codeHeaders.has(cell))
+            && cells.some((cell) => countHeaders.has(cell));
         });
         const jsonData = XLSX.utils.sheet_to_json(firstSheet, {
           range: headerIdx >= 0 ? headerIdx : 0,
         }) as Record<string, unknown>[];
 
+        const cellByHeaders = (row: Record<string, unknown>, names: Set<string>) => {
+          for (const [key, val] of Object.entries(row)) {
+            if (names.has(foldHeader(key))) return val;
+          }
+          return undefined;
+        };
+        const codesMatch = (sheetCode: string, sku: string) => {
+          const left = formatSpreadsheetCode(sheetCode).trim();
+          const right = formatSpreadsheetCode(sku).trim();
+          if (!left || !right) return false;
+          if (left.toLowerCase() === right.toLowerCase()) return true;
+          if (/^\d+$/.test(left) && /^\d+$/.test(right)) {
+            const strip = (value: string) => value.replace(/^0+/, '') || '0';
+            return strip(left) === strip(right);
+          }
+          return false;
+        };
+
         const newAdjustments = new Map<string, number>();
         let matched = 0;
 
         jsonData.forEach((row) => {
-          // Try to match by SKU
-          const sku = String(row[COL_CODE] || row['codigo'] || row['SKU'] || row['sku'] || '').trim();
-          const count = parseInt(String(row[COL_PHYSICAL] || row['contagem'] || row['Count'] || row[COL_PHYSICAL_SHORT] || 0), 10);
-
-          if (sku && !isNaN(count)) {
-            const product = products.find(p => p.sku.toLowerCase() === sku.toLowerCase());
-            if (product) {
-              newAdjustments.set(product.id, count);
-              matched++;
-            }
+          const sku = formatSpreadsheetCode(cellByHeaders(row, codeHeaders)).trim();
+          const countCell = cellByHeaders(row, countHeaders);
+          if (countCell === undefined || countCell === null || String(countCell).trim() === '') return;
+          const count = typeof countCell === 'number'
+            ? roundStockQuantity(countCell)
+            : parseCountDraft(String(countCell));
+          if (!sku || count == null || count < 0) return;
+          const product = products.find((p) => codesMatch(sku, p.sku));
+          if (product) {
+            newAdjustments.set(product.id, count);
+            matched++;
           }
         });
 
@@ -478,10 +508,21 @@ export function InventoryAdjustmentDialog({
                       <TableCell>
                         <Input
                           type="text"
-                          inputMode="numeric"
+                          inputMode="decimal"
                           autoComplete="off"
-                          value={item.physicalCount ?? ''}
-                          onChange={(e) => handlePhysicalCountChange(item.productId, e.target.value)}
+                          value={countDrafts[item.productId] ?? (item.physicalCount ?? '')}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setCountDrafts((prev) => ({ ...prev, [item.productId]: raw }));
+                            handlePhysicalCountChange(item.productId, raw);
+                          }}
+                          onBlur={() => {
+                            setCountDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[item.productId];
+                              return next;
+                            });
+                          }}
                           placeholder="—"
                           className="h-8 text-center"
                         />

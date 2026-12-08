@@ -42,14 +42,30 @@ interface AdvancedDataGridProps {
   preSorted?: boolean;
 }
 
+function parseGridFilterNumber(raw: string): number | null {
+  const text = String(raw ?? '').trim().replace(/\s/g, '');
+  if (!text) return null;
+  let normalized = text;
+  if (text.includes(',')) {
+    if (!/^-?\d{1,3}(\.\d{3})*(,\d+)?$/.test(text) && !/^-?\d+(,\d+)?$/.test(text)) return null;
+    normalized = text.replace(/\./g, '').replace(',', '.');
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(text)) {
+    normalized = text.replace(/\./g, '');
+  } else if (!/^-?\d+(\.\d+)?$/.test(text)) {
+    return null;
+  }
+  const n = Number(normalized);
+  return Number.isFinite(n) ? n : null;
+}
+
 function matchesCondition(val: string, numVal: number, cond: FilterCondition, isNumber: boolean): boolean {
   const op = cond.operator;
   if (op === 'is_blank') return !val || val.trim() === '';
   if (op === 'is_not_blank') return !!val && val.trim() !== '';
 
   if (isNumber) {
-    const target = parseFloat(cond.value);
-    if (isNaN(target)) return true;
+    const target = parseGridFilterNumber(cond.value);
+    if (target == null) return false;
     switch (op) {
       case 'equals': return numVal === target;
       case 'not_equals': return numVal !== target;

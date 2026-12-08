@@ -18,6 +18,8 @@ const require = createRequire(import.meta.url);
 const testFiles = [
   'test/backup.test.js',
   'test/transactionEngine.test.js',
+  'test/stockAdjustmentFixes.test.js',
+  'test/postingContract.test.js',
   'test/documentSequences.test.js',
   'test/documentSequenceFailClosed.test.js',
   'test/companySettings.test.js',
@@ -54,6 +56,7 @@ const testFiles = [
   'test/goLiveGuards.test.js',
   'test/monthControl.test.js',
   'test/saleLineCost.test.js',
+  'test/mixedPaymentAndTransferCost.test.js',
   'test/manualJournalEdit.test.js',
   'test/ensureAuthUsersReady.test.js',
   'test/passwordAuth.test.js',
@@ -66,6 +69,7 @@ const testFiles = [
   'test/branchCaixaOnCheckoutClient.test.js',
   'test/cityUiCache.test.js',
   'test/desktopShell.test.js',
+  'test/agingAsOf.test.js',
 ];
 
 function resolveElectronBinary() {

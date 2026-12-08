@@ -81,7 +81,6 @@ import { StockEntryDialog } from '@/components/inventory/StockEntryDialog';
 import { StockExitDialog } from '@/components/inventory/StockExitDialog';
 import { toast } from 'sonner';
 import { logTransaction } from '@/lib/transactionHistory';
-import { saveStockMovement } from '@/lib/storage';
 import { applyStockAdjustmentLines } from '@/lib/inventoryStockAdjust';
 import { useTranslation } from '@/i18n';
 import { inventoryFoodCategoryLabel } from '@/lib/inventoryFoodCategories';
@@ -95,6 +94,15 @@ type StockListFilter = 'all' | 'qtyGt0' | 'qtyLt0';
 
 /** Remote stock events (any till's sale) reload the open grid at most this often. */
 const BACKGROUND_GRID_REFRESH_MS = 5_000;
+
+function toastOutAdjustmentWarnings(warnings: string[] | undefined) {
+  const list = (warnings || []).map((w) => String(w || '').trim()).filter(Boolean);
+  if (list.length === 0) return;
+  const shown = list.slice(0, 5);
+  const omitted = list.length - shown.length;
+  const description = omitted > 0 ? `${shown.join('\n')} (+${omitted})` : shown.join('\n');
+  toast.warning(list.length === 1 ? '1 aviso' : `${list.length} avisos`, { description });
+}
 
 function mapMovementReason(referenceType: string, movementType: string): StockMovement['reason'] {
   const ref = String(referenceType || '').trim().toLowerCase();
@@ -501,6 +509,8 @@ export default function Inventory() {
   const [countSheetDialogOpen, setCountSheetDialogOpen] = useState(false);
   const [reconciliationDialogOpen, setReconciliationDialogOpen] = useState(false);
   const [physicalCountBranchId, setPhysicalCountBranchId] = useState('');
+  const countAdjustIdsRef = useRef<{ key: string; inId: string; outId: string } | null>(null);
+  const reconcileIdsRef = useRef<{ key: string; inId: string; outId: string } | null>(null);
   const [physicalCountProducts, setPhysicalCountProducts] = useState<Product[]>([]);
   const [physicalCountLoading, setPhysicalCountLoading] = useState(false);
   const [adjustmentDialogOpen, setAdjustmentDialogOpen] = useState(false);
@@ -926,12 +936,12 @@ export default function Inventory() {
   ]);
 
   const handleSaveProduct = async (product: Product & { preserveStock?: boolean }) => {
-    const targetBranchId =
-      (product.branchId && product.branchId !== 'all' ? product.branchId : null)
-      || listBranchId
-      || inventoryBranch?.id
-      || mainBranch?.id
-      || '';
+    const isUpdate = Boolean(selectedProduct && selectedProduct.id === product.id);
+    const explicitBranch = product.branchId && product.branchId !== 'all' ? product.branchId : '';
+    // Edits keep the row's own branch (including a catalog row with no branch).
+    const targetBranchId = isUpdate
+      ? explicitBranch
+      : (explicitBranch || listBranchId || inventoryBranch?.id || mainBranch?.id || '');
     const gridProduct: Product & { propagatePrices?: boolean } = {
       ...product,
       branchId: targetBranchId,
@@ -942,7 +952,6 @@ export default function Inventory() {
     // Patch UI immediately; do not await a full Tailscale inventory-grid reload.
     const writeOpts = { skipListMerge: true, lightweightChangedEvent: true } as const;
     try {
-      const isUpdate = Boolean(selectedProduct && selectedProduct.id === product.id);
       if (isUpdate) {
         const saved = await updateProduct(gridProduct, writeOpts);
         const barcode = String(gridProduct.barcode || saved.barcode || '').trim();
@@ -1064,8 +1073,6 @@ export default function Inventory() {
   };
 
   const entryReferenceType = (reason: StockEntryReason): string => {
-    if (reason === 'purchase') return 'purchase';
-    if (reason === 'transfer_in') return 'transfer';
     if (reason === 'initial') return 'initial';
     return 'adjustment';
   };
@@ -1141,6 +1148,14 @@ export default function Inventory() {
     ].filter(Boolean);
     const movementNotes = noteParts.join(' — ');
     const docRef = receiptNumber.trim() || `CNT-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)}`;
+    const adjustKey = `${targetWarehouseId}|${receiptNumber.trim()}|${adjustments
+      .map((a) => `${a.productId}:${a.difference}`)
+      .sort()
+      .join(',')}`;
+    if (!countAdjustIdsRef.current || countAdjustIdsRef.current.key !== adjustKey) {
+      countAdjustIdsRef.current = { key: adjustKey, inId: generateId(), outId: generateId() };
+    }
+    const { inId, outId } = countAdjustIdsRef.current;
 
     const mapLine = (adj: { productId: string; difference: number }) => {
       const product = adjustmentProducts.find((p) => p.id === adj.productId)
@@ -1157,6 +1172,7 @@ export default function Inventory() {
     const increases = adjustments.filter((a) => a.difference > 0);
     const decreases = adjustments.filter((a) => a.difference < 0);
     const allErrors: string[] = [];
+    const outWarnings: string[] = [];
     let totalApplied = 0;
     const mergedUpdates: import('@/lib/inventoryStockAdjust').StockProductUpdate[] = [];
     const prevStock = new Map(
@@ -1177,6 +1193,7 @@ export default function Inventory() {
         notes: movementNotes,
         createdBy: currentUser?.id || currentUser?.name || 'system',
         previousStockById: prevStock,
+        clientRequestId: inId,
       });
       totalApplied += result.applied;
       allErrors.push(...result.errors);
@@ -1193,9 +1210,11 @@ export default function Inventory() {
         notes: movementNotes,
         createdBy: currentUser?.id || currentUser?.name || 'system',
         previousStockById: prevStock,
+        clientRequestId: outId,
       });
       totalApplied += result.applied;
       allErrors.push(...result.errors);
+      if (result.warnings?.length) outWarnings.push(...result.warnings);
       if (result.productUpdates?.length) {
         // Later OUT wins over earlier IN for the same product in one count doc.
         const byId = new Map(mergedUpdates.map((u) => [u.productId, u]));
@@ -1225,11 +1244,17 @@ export default function Inventory() {
 
     refreshInventoryAfterStockAdjust(targetWarehouseId, mergedUpdates);
 
+    if (allErrors.length === 0 && totalApplied > 0) countAdjustIdsRef.current = null;
     if (totalApplied === 0) {
       throw new Error(allErrors.slice(0, 3).join('; ') || t.stockEntryUi.saveFailed);
     }
     if (allErrors.length > 0) {
       toast.error(allErrors.slice(0, 3).join('; '));
+    }
+    if (outWarnings.length > 0) {
+      const pending = outWarnings.slice();
+      // Count dialog shows its success toast after this returns.
+      setTimeout(() => toastOutAdjustmentWarnings(pending), 0);
     }
   }, [
     adjustmentProducts,
@@ -1263,6 +1288,7 @@ export default function Inventory() {
         totalLandingCosts?: number;
         freightSourceAccount?: string;
         freightSourceName?: string;
+        clientRequestId?: string;
       },
     ) => {
       const targetWarehouseId = meta.warehouseId || warehouseId;
@@ -1278,7 +1304,6 @@ export default function Inventory() {
         meta.currency && meta.currency !== 'KZ'
           ? `${t.stockEntryUi.currency}: ${meta.currency} · ${t.stockEntryUi.exchangeRate}: ${meta.currencyRate}`
           : null,
-        meta.reason === 'transfer_in' ? t.stockEntryUi.reasonTransferIn : null,
         meta.notes,
       ].filter(Boolean);
 
@@ -1301,6 +1326,7 @@ export default function Inventory() {
         landingCosts: meta.totalLandingCosts,
         freightSourceAccount: meta.freightSourceAccount,
         freightSourceName: meta.freightSourceName,
+        clientRequestId: meta.clientRequestId,
         previousStockById: new Map(
           items.map((item) => [
             item.productId,
@@ -1360,6 +1386,7 @@ export default function Inventory() {
         branchName: string;
         currency: string;
         currencyRate: number;
+        clientRequestId?: string;
       },
     ) => {
       const targetWarehouseId = meta.warehouseId || warehouseId;
@@ -1395,6 +1422,7 @@ export default function Inventory() {
         entryDate: meta.exitDate,
         notes,
         createdBy: currentUser?.id || currentUser?.name || 'system',
+        clientRequestId: meta.clientRequestId,
         previousStockById: new Map(
           items.map((item) => [
             item.productId,
@@ -1437,9 +1465,117 @@ export default function Inventory() {
       toast.success(
         result.journalEntryId ? `${msg} (${t.stockExitUi.journalPosted})` : msg,
       );
+      toastOutAdjustmentWarnings(result.warnings);
     },
     [warehouseId, productsById, refreshInventoryAfterStockAdjust, t],
   );
+
+  const handleReconcile = useCallback(async (
+    adjustments: {
+      productId: string;
+      sku: string;
+      name: string;
+      previousStock: number;
+      countedStock: number;
+      difference: number;
+      reason: string;
+    }[],
+  ) => {
+    const warehouseId = physicalCountBranch?.id || physicalCountBranchId || '';
+    if (!warehouseId) {
+      toast.error(t.inventoryAdjustUi.branchRequiredDesc);
+      throw new Error(t.inventoryAdjustUi.branchRequiredDesc);
+    }
+    const currentUser = JSON.parse(localStorage.getItem('kwanzaerp_current_user') || '{}');
+    const createdBy = currentUser?.id || currentUser?.name || 'system';
+    const note = adjustments[0]?.reason || 'Contagem física';
+    const docRef = `REC-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)}`;
+    const key = `${warehouseId}|${adjustments.map((a) => `${a.productId}:${a.difference}`).sort().join(',')}`;
+    if (!reconcileIdsRef.current || reconcileIdsRef.current.key !== key) {
+      reconcileIdsRef.current = { key, inId: generateId(), outId: generateId() };
+    }
+    const { inId, outId } = reconcileIdsRef.current;
+    const prevStock = new Map(adjustments.map((a) => [a.productId, Number(a.previousStock) || 0] as const));
+    const toLine = (adj: { productId: string; sku: string; name: string; difference: number }) => {
+      const product = inventoryRows.find((p) => p.id === adj.productId);
+      return {
+        productId: adj.productId,
+        sku: adj.sku || product?.sku || adj.productId,
+        name: adj.name || product?.name || '',
+        quantity: Math.abs(adj.difference),
+        unitCost: product?.cost ?? 0,
+      };
+    };
+    const increases = adjustments.filter((a) => a.difference > 0);
+    const decreases = adjustments.filter((a) => a.difference < 0);
+    const allErrors: string[] = [];
+    const outWarnings: string[] = [];
+    let totalApplied = 0;
+    const mergedUpdates: import('@/lib/inventoryStockAdjust').StockProductUpdate[] = [];
+
+    if (increases.length > 0) {
+      const result = await applyStockAdjustmentLines({
+        lines: increases.map(toLine),
+        warehouseId,
+        movementType: 'IN',
+        referenceType: 'adjustment',
+        referenceNumber: docRef,
+        notes: note,
+        createdBy,
+        previousStockById: prevStock,
+        clientRequestId: inId,
+      });
+      totalApplied += result.applied;
+      allErrors.push(...result.errors);
+      if (result.productUpdates?.length) mergedUpdates.push(...result.productUpdates);
+    }
+    if (decreases.length > 0) {
+      const result = await applyStockAdjustmentLines({
+        lines: decreases.map(toLine),
+        warehouseId,
+        movementType: 'OUT',
+        referenceType: 'adjustment',
+        referenceNumber: `${docRef}-OUT`,
+        notes: note,
+        createdBy,
+        previousStockById: prevStock,
+        clientRequestId: outId,
+      });
+      totalApplied += result.applied;
+      allErrors.push(...result.errors);
+      if (result.warnings?.length) outWarnings.push(...result.warnings);
+      if (result.productUpdates?.length) {
+        const byId = new Map(mergedUpdates.map((u) => [u.productId, u]));
+        for (const u of result.productUpdates) byId.set(u.productId, u);
+        mergedUpdates.length = 0;
+        mergedUpdates.push(...byId.values());
+      }
+    }
+
+    refreshInventoryAfterStockAdjust(warehouseId, mergedUpdates);
+    if (totalApplied === 0) {
+      const message = allErrors.slice(0, 3).join('; ') || 'Não foi possível gravar a reconciliação.';
+      toast.error(message);
+      throw new Error(message);
+    }
+    if (allErrors.length > 0) {
+      toast.error(allErrors.slice(0, 3).join('; '));
+      throw new Error(allErrors.slice(0, 3).join('; '));
+    }
+    reconcileIdsRef.current = null;
+    toast.success(t.reconcileUi.reconciliationDone, {
+      description: t.reconcileUi.reconciliationDoneDesc
+        .replace('{count}', String(adjustments.length))
+        .replace('{ref}', docRef),
+    });
+    toastOutAdjustmentWarnings(outWarnings);
+  }, [
+    physicalCountBranch?.id,
+    physicalCountBranchId,
+    inventoryRows,
+    refreshInventoryAfterStockAdjust,
+    t,
+  ]);
 
   // Get existing SKUs for duplicate detection
   const existingSkus = inventoryRows.map(p => p.sku);
@@ -2086,48 +2222,7 @@ export default function Inventory() {
         products={physicalCountProducts}
         branch={physicalCountBranch}
         categories={[...new Set(physicalCountProducts.map((p) => p.category).filter(Boolean))]}
-        onReconcile={(adjustments) => {
-          const currentUser = JSON.parse(localStorage.getItem('kwanzaerp_current_user') || '{}');
-          const writeOpts = { skipListMerge: true, lightweightChangedEvent: true } as const;
-
-          adjustments.forEach((adj) => {
-            const product = inventoryRows.find((p) => p.id === adj.productId);
-            if (product) {
-              const next = {
-                ...product,
-                stock: adj.countedStock,
-                updatedAt: new Date().toISOString(),
-              };
-              patchInventoryRow(next);
-              void updateProduct(next, writeOpts).then((saved) => {
-                patchInventoryRow({ ...saved, branchId: saved.branchId || product.branchId });
-              }).catch((err) => {
-                console.warn('[Inventory] reconciliation product update:', err);
-              });
-
-              const movementType = adj.difference > 0 ? 'IN' : 'OUT';
-              void saveStockMovement({
-                id: `sm_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                productId: adj.productId,
-                productName: product.name,
-                sku: product.sku,
-                branchId: currentBranch?.id || '',
-                type: movementType,
-                quantity: Math.abs(adj.difference),
-                reason: 'adjustment',
-                createdBy: currentUser?.id || 'system',
-                notes: adj.reason,
-                createdAt: new Date().toISOString(),
-              });
-            }
-          });
-
-          window.dispatchEvent(
-            new CustomEvent(PRODUCTS_CHANGED_EVENT, {
-              detail: { branchId: currentBranch?.id || listBranchId, lightweight: true },
-            }),
-          );
-        }}
+        onReconcile={handleReconcile}
         currentUser={JSON.parse(localStorage.getItem('kwanzaerp_current_user') || '{}')?.name}
       />
 

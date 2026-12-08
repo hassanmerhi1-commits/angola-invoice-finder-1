@@ -27,6 +27,7 @@ import { format, type Locale } from 'date-fns';
 import { pt, enUS } from 'date-fns/locale';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api/client';
+import { parseSpreadsheetNumber, roundStockQuantity } from '@/lib/excel';
 
 const transferDialogFullscreen = cn(
   'nexor-fs-dialog fixed inset-0 left-0 top-0 z-50 flex h-screen w-screen max-w-none translate-x-0 translate-y-0',
@@ -37,16 +38,12 @@ const transferDialogFullscreen = cn(
 
 type TransferItem = TransferLineItem;
 
-function clampInt(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
 function parseNonNegativeQty(raw: string, fallback: number, max: number): number {
-  const digits = raw.replace(/\D/g, '');
-  if (!digits) return fallback;
-  const n = parseInt(digits, 10);
-  if (Number.isNaN(n)) return fallback;
-  return clampInt(n, 0, max);
+  const text = String(raw ?? '').trim();
+  if (!text) return fallback;
+  const n = parseSpreadsheetNumber(text);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(max, roundStockQuantity(n));
 }
 
 export default function StockTransfer() {
@@ -725,14 +722,14 @@ export default function StockTransfer() {
                         <TableCell>
                           <Input
                             type="text"
-                            inputMode="numeric"
+                            inputMode="decimal"
                             autoComplete="off"
                             value={
                               receivedQtyDrafts[item.productId]
                               ?? String(receivedQuantities[item.productId] ?? item.quantity)
                             }
                             onChange={(e) => {
-                              const raw = e.target.value.replace(/\D/g, '');
+                              const raw = e.target.value.replace(/[^\d,.\s]/g, '');
                               setReceivedQtyDrafts((prev) => ({ ...prev, [item.productId]: raw }));
                             }}
                             onBlur={() => {

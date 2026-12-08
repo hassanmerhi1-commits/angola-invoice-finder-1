@@ -1,4 +1,5 @@
 import { useState, useMemo, useCallback } from 'react';
+import { parseCountDraft } from '@/lib/excel';
 import { format } from 'date-fns';
 import { pt } from 'date-fns/locale';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -48,7 +49,7 @@ interface InventoryReconciliationDialogProps {
     countedStock: number;
     difference: number;
     reason: string;
-  }>) => void;
+  }>) => void | Promise<void>;
   currentUser?: string;
 }
 
@@ -67,6 +68,8 @@ export function InventoryReconciliationDialog({
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [countEntries, setCountEntries] = useState<Map<string, number | null>>(new Map());
+  const [countDrafts, setCountDrafts] = useState<Record<string, string>>({});
+  const [reconciling, setReconciling] = useState(false);
   const [reconciliationNotes, setReconciliationNotes] = useState('');
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
   const [countedBy, setCountedBy] = useState('');
@@ -135,13 +138,11 @@ export function InventoryReconciliationDialog({
   const handleCountChange = useCallback((productId: string, value: string) => {
     setCountEntries(prev => {
       const next = new Map(prev);
-      if (value === '' || value === null) {
+      const parsed = parseCountDraft(value);
+      if (parsed === null) {
         next.delete(productId);
-      } else {
-        const num = parseInt(value, 10);
-        if (!isNaN(num) && num >= 0) {
-          next.set(productId, num);
-        }
+      } else if (parsed !== undefined) {
+        next.set(productId, parsed);
       }
       return next;
     });
@@ -183,7 +184,9 @@ export function InventoryReconciliationDialog({
     setShowConfirmDialog(true);
   };
 
-  const confirmReconciliation = () => {
+  const confirmReconciliation = async (event?: React.MouseEvent) => {
+    event?.preventDefault();
+    if (reconciling) return;
     const adjustments = entries
       .filter(e => e.countedStock !== null && e.difference !== 0)
       .map(e => ({
@@ -196,40 +199,38 @@ export function InventoryReconciliationDialog({
         reason: e.difference > 0 ? t.reconcileUi.reasonPositive : t.reconcileUi.reasonNegative,
       }));
 
-    // Record transaction for audit
-    logTransaction({
-      category: 'inventory',
-      action: 'stock_adjusted',
-      entityType: 'reconciliation',
-      entityNumber: reconciliationNumber,
-      description: t.reconcileUi.auditDescription.replace('{count}', String(adjustments.length)),
-      details: {
-        countedBy,
-        notes: reconciliationNotes,
-        adjustmentsCount: adjustments.length,
-        totalDifferenceValue: summary.totalDifferenceValue,
-        adjustments: adjustments.map(a => ({
-          sku: a.sku,
-          previous: a.previousStock,
-          counted: a.countedStock,
-          diff: a.difference,
-        })),
-      },
-    });
-
-    // Call parent handler to apply adjustments
-    onReconcile(adjustments);
-
-    toast.success(t.reconcileUi.reconciliationDone, {
-      description: t.reconcileUi.reconciliationDoneDesc
-        .replace('{count}', String(adjustments.length))
-        .replace('{ref}', reconciliationNumber),
-    });
-
-    setShowConfirmDialog(false);
-    setCountEntries(new Map());
-    setReconciliationNotes('');
-    onOpenChange(false);
+    setReconciling(true);
+    try {
+      await onReconcile(adjustments);
+      logTransaction({
+        category: 'inventory',
+        action: 'stock_adjusted',
+        entityType: 'reconciliation',
+        entityNumber: reconciliationNumber,
+        description: t.reconcileUi.auditDescription.replace('{count}', String(adjustments.length)),
+        details: {
+          countedBy,
+          notes: reconciliationNotes,
+          adjustmentsCount: adjustments.length,
+          totalDifferenceValue: summary.totalDifferenceValue,
+          adjustments: adjustments.map(a => ({
+            sku: a.sku,
+            previous: a.previousStock,
+            counted: a.countedStock,
+            diff: a.difference,
+          })),
+        },
+      });
+      setShowConfirmDialog(false);
+      setCountEntries(new Map());
+      setCountDrafts({});
+      setReconciliationNotes('');
+      onOpenChange(false);
+    } catch {
+      // Parent already toasted the failure. Keep the dialog open for a retry.
+    } finally {
+      setReconciling(false);
+    }
   };
 
   const formatCurrency = (value: number) =>
@@ -356,10 +357,21 @@ export function InventoryReconciliationDialog({
                         <td className="py-2 px-2 text-center">
                           <Input
                             type="text"
-                            inputMode="numeric"
+                            inputMode="decimal"
                             autoComplete="off"
-                            value={entry.countedStock ?? ''}
-                            onChange={(e) => handleCountChange(entry.productId, e.target.value)}
+                            value={countDrafts[entry.productId] ?? (entry.countedStock ?? '')}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setCountDrafts((prev) => ({ ...prev, [entry.productId]: raw }));
+                              handleCountChange(entry.productId, raw);
+                            }}
+                            onBlur={() => {
+                              setCountDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[entry.productId];
+                                return next;
+                              });
+                            }}
                             className="h-8 w-20 text-center mx-auto"
                             placeholder="—"
                           />
@@ -502,7 +514,7 @@ export function InventoryReconciliationDialog({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t.reconcileUi.cancel}</AlertDialogCancel>
-            <AlertDialogAction onClick={confirmReconciliation}>
+            <AlertDialogAction disabled={reconciling} onClick={(e) => { void confirmReconciliation(e); }}>
               {t.reconcileUi.confirmAdjustments}
             </AlertDialogAction>
           </AlertDialogFooter>

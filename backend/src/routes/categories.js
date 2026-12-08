@@ -353,6 +353,18 @@ module.exports = function(broadcastTable) {
   router.delete('/:id', requirePermission('inventory_edit', 'admin_settings'), async (req, res) => {
     try {
       const { id } = req.params;
+      const currentRes = await db.query('SELECT * FROM categories WHERE id = $1 LIMIT 1', [id]);
+      const current = currentRes.rows[0];
+      if (!current) return res.status(404).json({ error: 'Category not found' });
+      const name = cleanCategoryName(current.name);
+      const productCount = await countProductsInCategory(db, name);
+      if (productCount > 0) {
+        return res.status(409).json({
+          error: 'destination_required',
+          message: 'Não pode desactivar: existem produtos nesta categoria.',
+          productCount,
+        });
+      }
       await db.query('UPDATE categories SET is_active = $1 WHERE id = $2', [inactiveFlag(), id]);
       await broadcastTable('categories');
       auditErpSafe(req, {

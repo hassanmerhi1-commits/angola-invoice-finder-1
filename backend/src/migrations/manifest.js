@@ -89,6 +89,10 @@ const MIGRATION_FILES = [
   '083_coa_account_75_detail.sql',
   '084_agt_nif_lookup.sql',
   '085_notification_user_state.sql',
+  '086_decimal_qty_adjustment_idempotency.sql',
+  '087_sale_caixa_and_product_codes.sql',
+  '088_sale_payments_and_transfer_unit_cost.sql',
+  '089_supplier_returns.sql',
 ];
 
 /** PostgreSQL errors that mean "already applied" — safe to skip. */

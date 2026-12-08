@@ -18,9 +18,10 @@ const {
   processStockAdjustment,
   voidStockAdjustment,
   replaceStockAdjustment,
+  lookupStockAdjustmentRequest,
   applyPurchaseSupplierToProducts,
 } = require('../transactionEngine');
-const { attachUserBranchScope, resolveWarehouseId, applyWriteBranchOverride, applyTransactionBodyScope } = require('../middleware/branchScope');
+const { attachUserBranchScope, resolveWarehouseId, applyWriteBranchOverride, applyTransactionBodyScope, isForeignBranch } = require('../middleware/branchScope');
 const { requirePermission } = require('../middleware/requirePermission');
 const { isUniqueSkuBranchError } = require('../lib/productSkuResolve');
 const { processTransactionBody } = require('../transactionProcessor');
@@ -36,6 +37,22 @@ const {
 } = require('../accounting');
 
 const SEQUENCE_DOCUMENT_TYPES = new Set(Object.keys(DOCUMENT_SEQUENCE_CONFIG));
+
+function stockAdjustmentErrorStatus(error, message, { edit = false } = {}) {
+  if (error?.status === 400 || error?.status === 409) return error.status;
+  const msg = String(message || '');
+  if (
+    msg.includes('insuficiente')
+    || msg.includes('obrigatório')
+    || msg.includes('inválido')
+    || msg.includes('Período')
+    || msg.includes('Factura de Compra')
+    || (edit && (msg.includes('não encontrado') || msg.includes('anulado')))
+  ) {
+    return 400;
+  }
+  return 500;
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -268,6 +285,27 @@ async function ensureFreightExpenseAccount(client) {
   );
 }
 
+const PARENT_STOCK_MOVEMENT_REFS = new Set([
+  'purchase',
+  'transfer',
+  'transfer_in',
+  'transfer_out',
+  'sale',
+  'opening',
+  'opening_balance',
+]);
+
+async function stockAdjustmentWarehouseId(documentId) {
+  const doc = await db.query(
+    `SELECT warehouse_id FROM stock_movements
+     WHERE reference_id = $1 AND COALESCE(reference_type, '') != 'adjustment_void'
+     ORDER BY created_at
+     LIMIT 1`,
+    [documentId],
+  );
+  return doc.rows[0]?.warehouse_id || null;
+}
+
 module.exports = function(broadcastTable) {
   const router = express.Router();
   router.use(attachUserBranchScope);
@@ -356,20 +394,31 @@ module.exports = function(broadcastTable) {
     }
   });
 
-  router.post('/stock-movements', requirePermission('inventory_adjust', 'accounting_create'), async (req, res) => {
+  router.post('/stock-movements', requirePermission('inventory_adjust'), async (req, res) => {
+    const referenceType = String(
+      req.body?.referenceType ?? req.body?.reference_type ?? 'adjustment',
+    ).trim().toLowerCase();
+    if (PARENT_STOCK_MOVEMENT_REFS.has(referenceType)) {
+      return res.status(400).json({
+        error: 'referenceType não permitido neste endpoint. Use um tipo de ajuste.',
+      });
+    }
     applyWriteBranchOverride(req, req.body, ['warehouseId', 'warehouse_id'], 'STOCK MOVEMENT');
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
       const movementType = normalizeStandaloneMovementType(req.body);
+      const actorId = req.user?.id || null;
       const movement = await recordStockMovement(client, {
         ...req.body,
         movementType,
-        referenceType: req.body.referenceType ?? req.body.reference_type ?? 'adjustment',
+        referenceType,
+        createdBy: actorId,
       });
       await require('../lib/standaloneStockJournal').postStandaloneStockJournal(client, movement, {
         ...req.body,
-        referenceType: req.body.referenceType ?? req.body.reference_type ?? 'adjustment',
+        referenceType,
+        createdBy: actorId,
       });
       await client.query('COMMIT');
       await broadcastTable('products');
@@ -383,7 +432,7 @@ module.exports = function(broadcastTable) {
   });
 
   /** Stock adjust entry/exit: movements + weighted cost (IN) + journal — single atomic transaction. */
-  router.post('/stock-adjustment', requirePermission('inventory_adjust', 'accounting_create'), async (req, res) => {
+  router.post('/stock-adjustment', requirePermission('inventory_adjust'), async (req, res) => {
     applyWriteBranchOverride(req, req.body, ['warehouseId', 'warehouse_id'], 'STOCK ADJUSTMENT');
     const client = await db.pool.connect();
     try {
@@ -392,10 +441,11 @@ module.exports = function(broadcastTable) {
         direction: req.body.direction,
         warehouseId: req.body.warehouseId ?? req.body.warehouse_id,
         referenceNumber: req.body.referenceNumber ?? req.body.reference_number,
-        referenceType: req.body.referenceType ?? req.body.reference_type,
-        entryDate: req.body.entryDate ?? req.body.entry_date,
+        referenceType: req.body.referenceType ?? req.body.reference_type ?? req.body.reason,
+        entryDate: req.body.entryDate ?? req.body.entry_date ?? req.body.date ?? req.body.adjustmentDate ?? req.body.adjustment_date,
         notes: req.body.notes,
-        createdBy: req.body.createdBy ?? req.body.created_by ?? req.user?.id,
+        createdBy: req.user?.id,
+        clientRequestId: req.body.clientRequestId ?? req.body.client_request_id,
         lines: req.body.lines,
         landingCosts: req.body.landingCosts ?? req.body.landing_costs,
         freightSourceAccount: req.body.freightSourceAccount ?? req.body.freight_source_account,
@@ -419,14 +469,17 @@ module.exports = function(broadcastTable) {
       return;
     } catch (error) {
       await client.query('ROLLBACK');
+      if (error?.code === 'STOCK_ADJUSTMENT_REQUEST_CONFLICT') {
+        try {
+          const clientRequestId = req.body?.clientRequestId || req.body?.client_request_id;
+          const existing = clientRequestId
+            ? await lookupStockAdjustmentRequest(db, clientRequestId)
+            : null;
+          if (existing) return res.status(201).json(existing);
+        } catch (_) { /* replay the original error below */ }
+      }
       const msg = error.message || 'Failed to process stock adjustment';
-      const status =
-        msg.includes('insuficiente') ||
-        msg.includes('obrigatório') ||
-        msg.includes('inválido') ||
-        msg.includes('Período')
-          ? 400
-          : 500;
+      const status = stockAdjustmentErrorStatus(error, msg);
       res.status(status).json({ error: msg });
     } finally {
       client.release();
@@ -434,13 +487,17 @@ module.exports = function(broadcastTable) {
   });
 
   /** Void (delete) a stock adjustment document — reverses stock and journal. */
-  router.delete('/stock-adjustment/:documentId', requirePermission('inventory_adjust', 'accounting_create'), async (req, res) => {
+  router.delete('/stock-adjustment/:documentId', requirePermission('inventory_adjust'), async (req, res) => {
+    const warehouseId = await stockAdjustmentWarehouseId(req.params.documentId);
+    if (warehouseId && isForeignBranch(req.branchScope, warehouseId)) {
+      return res.status(403).json({ error: 'Não pode alterar stock de outra filial' });
+    }
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
       const result = await voidStockAdjustment(client, {
         documentId: req.params.documentId,
-        voidedBy: req.body?.createdBy ?? req.body?.voidedBy ?? req.user?.id,
+        voidedBy: req.user?.id,
         reason: req.body?.reason,
       });
       await client.query('COMMIT');
@@ -461,7 +518,12 @@ module.exports = function(broadcastTable) {
   });
 
   /** Edit a stock adjustment — void original and post replacement. */
-  router.put('/stock-adjustment/:documentId', requirePermission('inventory_adjust', 'accounting_create'), async (req, res) => {
+  router.put('/stock-adjustment/:documentId', requirePermission('inventory_adjust'), async (req, res) => {
+    const warehouseId = await stockAdjustmentWarehouseId(req.params.documentId);
+    if (warehouseId && isForeignBranch(req.branchScope, warehouseId)) {
+      return res.status(403).json({ error: 'Não pode alterar stock de outra filial' });
+    }
+    applyWriteBranchOverride(req, req.body, ['warehouseId', 'warehouse_id'], 'STOCK ADJUSTMENT');
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
@@ -470,10 +532,10 @@ module.exports = function(broadcastTable) {
         direction: req.body.direction,
         warehouseId: req.body.warehouseId ?? req.body.warehouse_id,
         referenceNumber: req.body.referenceNumber ?? req.body.reference_number,
-        referenceType: req.body.referenceType ?? req.body.reference_type,
-        entryDate: req.body.entryDate ?? req.body.entry_date,
+        referenceType: req.body.referenceType ?? req.body.reference_type ?? req.body.reason,
+        entryDate: req.body.entryDate ?? req.body.entry_date ?? req.body.date ?? req.body.adjustmentDate ?? req.body.adjustment_date,
         notes: req.body.notes,
-        createdBy: req.body.createdBy ?? req.body.created_by ?? req.user?.id,
+        createdBy: req.user?.id,
         lines: req.body.lines,
         landingCosts: req.body.landingCosts ?? req.body.landing_costs,
         freightSourceAccount: req.body.freightSourceAccount ?? req.body.freight_source_account,
@@ -493,15 +555,7 @@ module.exports = function(broadcastTable) {
     } catch (error) {
       await client.query('ROLLBACK');
       const msg = error.message || 'Failed to update stock adjustment';
-      const status =
-        msg.includes('insuficiente') ||
-        msg.includes('obrigatório') ||
-        msg.includes('inválido') ||
-        msg.includes('Período') ||
-        msg.includes('não encontrado') ||
-        msg.includes('anulado')
-          ? 400
-          : 500;
+      const status = stockAdjustmentErrorStatus(error, msg, { edit: true });
       res.status(status).json({ error: msg });
     } finally {
       client.release();

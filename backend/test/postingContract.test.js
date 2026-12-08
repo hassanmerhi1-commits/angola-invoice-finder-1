@@ -6,6 +6,7 @@ const {
   standaloneStockNeedsJournal,
   buildPaymentJournalLines,
   buildStockAdjustmentJournalLines,
+  buildTransferReceiveJournalLines,
 } = require('../src/lib/postingContract');
 const { cashCloseVariance, CASH_SHORT_ACCOUNT, CASH_OVER_ACCOUNT } = require('../src/lib/caixaCloseVariance');
 
@@ -68,6 +69,34 @@ test('a customer receipt debits cash and credits the customer', () => {
   assert.equal(lines[0].accountCode, '45121002');
   assert.equal(lines[0].debit, 4000);
   assert.equal(lines[1].credit, 4000);
+});
+
+test('a transfer between different branch stock accounts debits the destination and credits the origin', () => {
+  const lines = buildTransferReceiveJournalLines({
+    originAccount: '26100001',
+    destinationAccount: '26100002',
+    amount: 400,
+    fromName: 'Soyo',
+    toName: 'Cabinda',
+  });
+  assertBalanced(lines);
+  assert.equal(lines[0].accountCode, '26100002');
+  assert.equal(lines[0].debit, 400);
+  assert.equal(lines[1].accountCode, '26100001');
+  assert.equal(lines[1].credit, 400);
+});
+
+test('a transfer on one stock account is not posted', () => {
+  assert.deepEqual(buildTransferReceiveJournalLines({
+    originAccount: '261',
+    destinationAccount: '261',
+    amount: 400,
+  }), []);
+  assert.equal(buildTransferReceiveJournalLines({
+    originAccount: '',
+    destinationAccount: '26100002',
+    amount: 400,
+  }), null);
 });
 
 test('a supplier payment debits the supplier and credits cash', () => {

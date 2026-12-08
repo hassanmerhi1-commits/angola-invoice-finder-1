@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useMemo, useEffect, useDeferredValue } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useCart, useSales, useAuth, useClients } from '@/hooks/useERP';
+import { useCart, useSales, useAuth, useClients, isUuid } from '@/hooks/useERP';
 import { useCreditNotes } from '@/hooks/useFiscalDocuments';
 import { effectiveUnitPrice, clientPricing, normalizePriceLevel } from '@/lib/pricing';
 import { userHasPermission } from '@/lib/permissions';
@@ -49,6 +49,8 @@ import {
   recoveredShiftOpenedAt,
   shiftBusinessDate,
   isPriorDayOpenCaixaSession,
+  cashKeptFromSale,
+  normalizePosPaymentMethod,
 } from '@/lib/posShiftSales';
 import {
   appendShiftIssue,
@@ -61,6 +63,17 @@ import { readNexorPosNewSaleFlag, NEXOR_POS_NEW_SALE_NAV_STATE } from '@/lib/nex
 import { CREDIT_NOTES_CHANGED_EVENT } from '@/lib/storage';
 import { NEXOR_TOOLBAR } from '@/lib/nexorToolbarEvents';
 import { branchIdsEquivalent } from '@/lib/branchAccess';
+
+const POS_QTY_MAX = 100000;
+
+function parsePosQuantity(raw: string): { qty: number } | { error: 'too-large' } {
+  const parsedQty = parseFloat(String(raw ?? '').trim().replace(',', '.'));
+  if (!Number.isFinite(parsedQty) || parsedQty <= 0) return { qty: 1 };
+  const qty = Math.round((parsedQty + Number.EPSILON) * 1000) / 1000;
+  if (qty <= 0) return { qty: 1 };
+  if (qty > POS_QTY_MAX) return { error: 'too-large' };
+  return { qty };
+}
 
 export default function POS() {
   const location = useLocation();
@@ -106,6 +119,12 @@ export default function POS() {
   const [priceLevel, setPriceLevel] = useState(() =>
     normalizePriceLevel(getCompanySettings().posDefaultPriceLevel ?? 1),
   );
+  // Set when a manager picks a tier. Cleared on a new sale or a branch change so
+  // a later client/branch default can apply. Background refreshes must not clear it.
+  const manualPriceLevelRef = useRef(false);
+  const seenPosBranchIdRef = useRef<string | null>(null);
+  const seenClientIdRef = useRef<string | null>(null);
+  const clientPriceAppliedRef = useRef('');
   // Company-wide fallback level, used only for walk-in sales at a branch that has no
   // explicit price level configured. A branch's own level overrides this.
   const [companyDefaultLevel, setCompanyDefaultLevel] = useState(() =>
@@ -147,17 +166,23 @@ export default function POS() {
     [priceFor],
   );
 
-  // Resolve the active price level by precedence: selected client's level wins, then
-  // the current branch's configured level, then the company-wide default.
-  useEffect(() => {
-    if (selectedClient) {
-      setPriceLevel(normalizePriceLevel(selectedClient.defaultPriceLevel ?? 1));
-    } else if (currentBranch) {
-      setPriceLevel(normalizePriceLevel(currentBranch.priceLevel ?? companyDefaultLevel));
-    } else {
-      setPriceLevel(companyDefaultLevel);
+  const searchListProducts = useMemo(
+    () => products.map((product) => toPricedProduct(product)),
+    [products, toPricedProduct],
+  );
+
+  const branchDefaultPriceLevel = useCallback(() => {
+    if (currentBranch) {
+      return normalizePriceLevel(currentBranch.priceLevel ?? companyDefaultLevel);
     }
-  }, [selectedClient, currentBranch?.id, currentBranch?.priceLevel, companyDefaultLevel]);
+    return companyDefaultLevel;
+  }, [currentBranch, companyDefaultLevel]);
+
+  const restoreWalkInPricing = useCallback(() => {
+    manualPriceLevelRef.current = false;
+    setSelectedClientId('');
+    setPriceLevel(branchDefaultPriceLevel());
+  }, [branchDefaultPriceLevel]);
 
   // Reprice existing cart lines when the price level or client adjustment changes.
   useEffect(() => {
@@ -189,6 +214,79 @@ export default function POS() {
   const [shiftExpenses, setShiftExpenses] = useState<Expense[]>([]);
   const bumpShiftIssues = useCallback(() => setShiftIssuesVersion((v) => v + 1), []);
   const [openingCaixa, setOpeningCaixa] = useState(false);
+
+  // Drop the previous branch's cart the first time the resolved POS branch id
+  // actually changes. The first id we see is the till coming online, not a switch.
+  // Price level follows branch id or client select/clear — not a product refresh.
+  useEffect(() => {
+    const nextBranchId = String(branchId || currentBranch?.id || '').trim();
+    const nextClientId = selectedClientId || '';
+
+    if (nextBranchId) {
+      const prevBranchId = seenPosBranchIdRef.current;
+      const firstBranch = prevBranchId == null;
+      const branchChanged = !firstBranch && !branchIdsEquivalent(prevBranchId, nextBranchId);
+      if (firstBranch || branchChanged) {
+        seenPosBranchIdRef.current = nextBranchId;
+        if (branchChanged) {
+          seenClientIdRef.current = '';
+          clientPriceAppliedRef.current = '';
+          manualPriceLevelRef.current = false;
+          cart.clearCart();
+          setSelectedClientId('');
+          setSearchTerm('');
+          setSearchHighlightIndex(-1);
+          setPendingQty('1');
+          setSelectedCartProductId(null);
+          setFocusCartQtyProductId(null);
+          setCheckoutOpen(false);
+          setPriceLevel(branchDefaultPriceLevel());
+          return;
+        }
+        if (!manualPriceLevelRef.current && !nextClientId) {
+          setPriceLevel(branchDefaultPriceLevel());
+        }
+      }
+    }
+
+    if (seenClientIdRef.current === null) {
+      seenClientIdRef.current = nextClientId;
+    }
+
+    if (seenClientIdRef.current !== nextClientId) {
+      seenClientIdRef.current = nextClientId;
+      clientPriceAppliedRef.current = '';
+      if (!nextClientId) {
+        manualPriceLevelRef.current = false;
+        setPriceLevel(branchDefaultPriceLevel());
+        return;
+      }
+      if (selectedClient) {
+        clientPriceAppliedRef.current = nextClientId;
+        setPriceLevel(normalizePriceLevel(selectedClient.defaultPriceLevel ?? 1));
+      }
+      return;
+    }
+
+    // Client row arrived after the id was chosen. A manual tier picked in
+    // between is left alone; a refresh of the same client must not reapply.
+    if (
+      nextClientId
+      && selectedClient
+      && clientPriceAppliedRef.current !== nextClientId
+      && !manualPriceLevelRef.current
+    ) {
+      clientPriceAppliedRef.current = nextClientId;
+      setPriceLevel(normalizePriceLevel(selectedClient.defaultPriceLevel ?? 1));
+    }
+  }, [
+    branchId,
+    currentBranch?.id,
+    selectedClientId,
+    selectedClient,
+    branchDefaultPriceLevel,
+    cart.clearCart,
+  ]);
   const shiftInvoiceCount = useMemo(
     () => selectPosShiftInvoices(sales, user, caixaSession, salesDay).rows.length,
     [sales, user, caixaSession, salesDay],
@@ -390,9 +488,12 @@ export default function POS() {
         });
         return;
       }
-      const parsedQty = parseFloat(pendingQty);
-      const qty = Number.isFinite(parsedQty) && parsedQty > 0 && parsedQty < 1000 ? parsedQty : 1;
-      cart.addItem(priced, qty);
+      const parsed = parsePosQuantity(pendingQty);
+      if ('error' in parsed) {
+        toast.error(t.posUi.quantityTooLarge);
+        return;
+      }
+      cart.addItem(priced, parsed.qty);
       setSelectedCartProductId(product.id);
       toast.success(t.posUi.itemAdded.replace('{name}', product.name));
       setPendingQty('1');
@@ -466,11 +567,12 @@ export default function POS() {
   }, []);
 
   const handleBarcodeScan = useCallback(
-    (barcode: string) => {
+    (barcode: string, qtyOverride?: number) => {
       const code = String(barcode || '').trim();
       if (!code) return;
+      const qtyWasScanTarget = document.activeElement === qtyInputRef.current;
       setSearchTerm('');
-      setPendingQty('1');
+      if (qtyWasScanTarget) setPendingQty('1');
       const product = findPosProductByCode(products, code);
       if (product) {
         const priced = toPricedProduct(product);
@@ -480,9 +582,18 @@ export default function POS() {
           });
           return;
         }
-        cart.addItem(priced);
+        // A wedge scan into the quantity box is the code itself, not a typed qty.
+        const parsed = qtyOverride != null || qtyWasScanTarget
+          ? { qty: qtyOverride ?? 1 }
+          : parsePosQuantity(pendingQty);
+        if ('error' in parsed) {
+          toast.error(t.posUi.quantityTooLarge);
+          return;
+        }
+        cart.addItem(priced, parsed.qty);
         setSelectedCartProductId(product.id);
         setFocusCartQtyProductId(product.id);
+        setPendingQty('1');
         setLastScannedBarcode(code);
         toast.success(t.posUi.itemAdded.replace('{name}', product.name), {
           description: `${t.posUi.code}: ${code}`,
@@ -507,7 +618,7 @@ export default function POS() {
         description: `${t.posUi.code}: ${code}`,
       });
     },
-    [products, cart, t.posUi, t.inventory.outOfStock, toPricedProduct, focusSearch],
+    [products, cart, pendingQty, t.posUi, t.inventory.outOfStock, toPricedProduct, focusSearch],
   );
 
   useBarcodeScanner({
@@ -540,12 +651,12 @@ export default function POS() {
   }, [completingSale, canSellOnOpenShift, mustClosePriorDay, cart.items, t.posUi]);
 
   const handleClearCart = useCallback(() => {
-    if (cart.items.length > 0) {
-      cart.clearCart();
-      setSelectedCartProductId(null);
-      setFocusCartQtyProductId(null);
-      toast.info(t.posUi.cartCleared);
-    }
+    if (cart.items.length === 0) return;
+    if (!window.confirm(t.posUi.confirmClearCart)) return;
+    cart.clearCart();
+    setSelectedCartProductId(null);
+    setFocusCartQtyProductId(null);
+    toast.info(t.posUi.cartCleared);
   }, [cart, t.posUi]);
 
   const beginNewSaleSession = useCallback(() => {
@@ -557,9 +668,8 @@ export default function POS() {
     setSearchHighlightIndex(-1);
     setSelectedCartProductId(null);
     setFocusCartQtyProductId(null);
-    setSelectedClientId('');
-    setPriceLevel(1);
-  }, [cart]);
+    restoreWalkInPricing();
+  }, [cart, restoreWalkInPricing]);
 
   useEffect(() => {
     if (!readNexorPosNewSaleFlag(location.state)) return;
@@ -585,12 +695,8 @@ export default function POS() {
   }, [beginNewSaleSession, handleCheckout, handleClearCart]);
 
   const handleEscape = useCallback(() => {
-    if (searchTerm.trim()) {
-      clearSearch();
-      return;
-    }
-    handleClearCart();
-  }, [searchTerm, clearSearch, handleClearCart]);
+    if (searchTerm.trim()) clearSearch();
+  }, [searchTerm, clearSearch]);
 
   const shortcuts: KeyboardShortcut[] = useMemo(
     () => [
@@ -600,43 +706,64 @@ export default function POS() {
       {
         key: '+',
         action: () => {
-          if (cart.items.length > 0) {
-            const lastItem = cart.items[cart.items.length - 1];
-            cart.updateQuantity(lastItem.product.id, lastItem.quantity + 1);
-          }
+          const selected = selectedCartProductId
+            ? cart.items.find((item) => item.product.id === selectedCartProductId)
+            : undefined;
+          const item = selected ?? cart.items[cart.items.length - 1];
+          if (!item) return;
+          cart.updateQuantity(
+            item.product.id,
+            Math.round((item.quantity + 1 + Number.EPSILON) * 1000) / 1000,
+          );
         },
         description: t.posUi.increaseLastItem,
       },
       {
         key: '-',
         action: () => {
-          if (cart.items.length > 0) {
-            const lastItem = cart.items[cart.items.length - 1];
-            if (lastItem.quantity > 1) {
-              cart.updateQuantity(lastItem.product.id, lastItem.quantity - 1);
-            }
-          }
+          const selected = selectedCartProductId
+            ? cart.items.find((item) => item.product.id === selectedCartProductId)
+            : undefined;
+          const item = selected ?? cart.items[cart.items.length - 1];
+          if (!item || item.quantity <= 1) return;
+          cart.updateQuantity(
+            item.product.id,
+            Math.round((item.quantity - 1 + Number.EPSILON) * 1000) / 1000,
+          );
         },
         description: t.posUi.decreaseLastItem,
       },
       {
         key: 'Delete',
         action: () => {
-          if (cart.items.length > 0) {
-            const lastItem = cart.items[cart.items.length - 1];
-            cart.removeItem(lastItem.product.id);
-            toast.info(t.posUi.itemRemoved.replace('{name}', lastItem.product.name));
-          }
+          const selected = selectedCartProductId
+            ? cart.items.find((item) => item.product.id === selectedCartProductId)
+            : undefined;
+          const item = selected ?? cart.items[cart.items.length - 1];
+          if (!item) return;
+          cart.removeItem(item.product.id);
+          if (item.product.id === selectedCartProductId) setSelectedCartProductId(null);
+          toast.info(t.posUi.itemRemoved.replace('{name}', item.product.name));
         },
         description: t.posUi.removeLastItem,
       },
     ],
-    [handleCheckout, handleEscape, focusSearch, cart, t.posUi],
+    [handleCheckout, handleEscape, focusSearch, cart, selectedCartProductId, t.posUi],
   );
+
+  const posOverlayOpen =
+    checkoutOpen
+    || receiptOpen
+    || completingSale
+    || endOfDayForcedOpen
+    || clientPickerOpen
+    || payExpenseOpen
+    || printerSettingsOpen
+    || (!!branchId && !caixaLoading && !caixaOpen && !mustClosePriorDay);
 
   useKeyboardShortcuts({
     shortcuts,
-    enabled: !checkoutOpen && !receiptOpen && !completingSale && !endOfDayForcedOpen,
+    enabled: !posOverlayOpen,
   });
 
   const handleCompleteSale = async (
@@ -647,6 +774,7 @@ export default function POS() {
     discountPct = 0,
     clientId?: string,
     clientRequestId?: string,
+    payments?: { method: string; amount: number }[],
   ) => {
     // Caixa has no branch picker — branch is auto from the user/PC. Prefer the
     // resolved POS branch; fall back to the user's assigned branchId if needed.
@@ -686,6 +814,12 @@ export default function POS() {
         quantity: item.quantity,
       }));
 
+      const openSessionId = String(caixaSession?.id || '').trim();
+      const openCaixaId = String(caixaSession?.caixaId || '').trim();
+      // Local offline shifts use a session_* id until the city assigns a UUID.
+      const saleCaixaSessionId = isUuid(openSessionId) ? openSessionId : undefined;
+      const saleCaixaId = saleCaixaSessionId && isUuid(openCaixaId) ? openCaixaId : undefined;
+
       const sale = await completeSale(
         cart.items,
         saleBranch.code,
@@ -698,11 +832,17 @@ export default function POS() {
         discountPct,
         clientId,
         clientRequestId,
+        saleCaixaId,
+        saleCaixaSessionId,
+        payments,
       );
 
       applySoldQuantities(soldLines);
       cart.clearCart();
       setSearchTerm('');
+      setSelectedCartProductId(null);
+      setFocusCartQtyProductId(null);
+      restoreWalkInPricing();
 
       setLastSale(sale);
       setCheckoutOpen(false);
@@ -721,13 +861,19 @@ export default function POS() {
       // Tracked in memory so the open-caixa gate stays closed; also persisted to the
       // caixa ledger on a best-effort basis (no-op in SQLite desktop mode, where the
       // accounting store is reserved for the Express backend).
-      if (paymentMethod === 'cash') {
-        recordCashSale(sale.total);
+      const drawerCash = paymentMethod === 'cash' ? sale.total : cashKeptFromSale(sale);
+      const opensDrawer = paymentMethod === 'cash'
+        || (sale.payments || []).some(
+          (part) => normalizePosPaymentMethod(part.method) === 'cash' && Number(part.amount) > 0,
+        );
+      if (paymentMethod === 'cash' || drawerCash > 0) {
+        const postedCash = paymentMethod === 'cash' ? sale.total : drawerCash;
+        recordCashSale(postedCash);
         void processSalePayment(
           saleBranch.id,
           sale.id,
           sale.invoiceNumber,
-          sale.total,
+          postedCash,
           'cash',
           user.id,
           customerName,
@@ -761,7 +907,7 @@ export default function POS() {
       void (async () => {
         try {
           const printResult = await printPosThermalReceipts(sale, saleBranch, {
-            openDrawer: paymentMethod === 'cash',
+            openDrawer: opensDrawer,
           });
           if (printResult.success) {
             if (saleBranch.id && caixaSession?.id) {
@@ -926,11 +1072,12 @@ export default function POS() {
       {/* Search results when typing */}
       {branchId && (
         <PosProductSearchList
-          products={products}
+          products={searchListProducts}
           searchTerm={deferredSearchTerm}
           highlightedProductId={highlightedProductId}
           onProductSelect={(product) => {
-            addProductToCart(product);
+            const original = products.find((row) => row.id === product.id) ?? product;
+            addProductToCart(original);
             clearSearch();
           }}
         />
@@ -953,7 +1100,7 @@ export default function POS() {
                 e.preventDefault();
                 const raw = String(pendingQty || '').trim();
                 if (raw.replace(/\D/g, '').length >= 6) {
-                  handleBarcodeScan(raw);
+                  handleBarcodeScan(raw, 1);
                   setPendingQty('1');
                   return;
                 }
@@ -968,6 +1115,7 @@ export default function POS() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input
               ref={searchInputRef}
+              data-pos-search=""
               placeholder={t.posUi.searchAndAdd}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
@@ -1040,7 +1188,10 @@ export default function POS() {
           <div className="flex items-center gap-1.5">
             <Label className="text-[10px] uppercase tracking-wide text-muted-foreground shrink-0">{t.posUi.priceLabel}</Label>
             {canChoosePrice ? (
-              <Select value={String(priceLevel)} onValueChange={(v) => setPriceLevel(Number(v) as 1 | 2 | 3 | 4)}>
+              <Select value={String(priceLevel)} onValueChange={(v) => {
+                manualPriceLevelRef.current = true;
+                setPriceLevel(Number(v) as 1 | 2 | 3 | 4);
+              }}>
                 <SelectTrigger className="h-9 w-[120px] text-xs">
                   <SelectValue />
                 </SelectTrigger>
@@ -1158,7 +1309,10 @@ export default function POS() {
 
       <ReceiptDialog
         open={receiptOpen}
-        onOpenChange={setReceiptOpen}
+        onOpenChange={(open) => {
+          setReceiptOpen(open);
+          if (!open) restoreWalkInPricing();
+        }}
         sale={lastSale}
         branch={currentBranch}
         onNewSale={handleNewSale}

@@ -96,6 +96,22 @@ export async function enqueueStockMovementSync(payload: {
   });
 }
 
+/**
+ * One document per event. Payload is the POST /transactions/stock-adjustment body.
+ * Idempotency key is clientRequestId, same as sale.created — the server posts once per id.
+ */
+export async function enqueueStockAdjustmentSync(body: object): Promise<boolean> {
+  const record = body as Record<string, unknown>;
+  const clientRequestId = String(record.clientRequestId || record.client_request_id || '').trim();
+  if (!clientRequestId) return false;
+  return enqueueClientSyncEvent({
+    type: 'stock_adjustment',
+    idempotencyKey: clientRequestId,
+    entityType: 'stock_adjustment',
+    payload: { ...record, clientRequestId },
+  });
+}
+
 function cryptoRandomId(): string {
   try {
     return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;

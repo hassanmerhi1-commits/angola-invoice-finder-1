@@ -234,55 +234,62 @@ export function getProductStockAtBranch(
   return row?.stock ?? 0;
 }
 
+function exactImportCode(value: string): string {
+  return String(value || '').trim().toLowerCase();
+}
+
+/** Leading zeros stripped only when the whole code is digits. Letters are never removed. */
+function digitsOnlyImportKey(value: string): string | null {
+  const raw = String(value || '').trim();
+  if (!/^\d+$/.test(raw)) return null;
+  return raw.replace(/^0+/, '') || '0';
+}
+
+/** One SKU across branches is one product. Two different SKUs at a fallback tier is a conflict. */
+function oneImportProduct(matches: Product[], branchId: string): Product | undefined {
+  if (matches.length === 0) return undefined;
+  const skus = new Set(matches.map((p) => exactImportCode(p.sku)));
+  if (skus.size > 1) return undefined;
+  return dedupeProductsBySku(matches, branchId)[0];
+}
+
 /** Match product by SKU or barcode (prefers selected branch when duplicates exist). */
 export function findProductByCodeOrBarcode(
   products: Product[],
   code: string,
   branchId: string,
 ): Product | undefined {
-  const keys = productCodeMatchKeys(code);
-  if (keys.length === 0) return undefined;
+  const want = exactImportCode(code);
+  if (!want) return undefined;
 
-  const skuMatches = products.filter((p) => {
-    const skuKeys = productCodeMatchKeys(p.sku);
-    return skuKeys.some((k) => keys.includes(k));
-  });
-  if (skuMatches.length > 0) {
-    return dedupeProductsBySku(skuMatches, branchId)[0];
-  }
+  const skuExact = products.filter((p) => exactImportCode(p.sku) === want);
+  if (skuExact.length > 0) return oneImportProduct(skuExact, branchId);
 
-  const barcodeMatches = products.filter((p) => {
-    if (!p.barcode) return false;
-    const barcodeKeys = productCodeMatchKeys(p.barcode);
-    return barcodeKeys.some((k) => keys.includes(k));
-  });
-  if (barcodeMatches.length > 0) {
-    return dedupeProductsBySku(barcodeMatches, branchId)[0];
-  }
+  const barcodeExact = products.filter((p) => p.barcode && exactImportCode(p.barcode) === want);
+  if (barcodeExact.length > 0) return oneImportProduct(barcodeExact, branchId);
+
+  const wantDigits = digitsOnlyImportKey(code);
+  if (!wantDigits) return undefined;
+
+  const skuDigits = products.filter((p) => digitsOnlyImportKey(p.sku) === wantDigits);
+  if (skuDigits.length > 0) return oneImportProduct(skuDigits, branchId);
+
+  const barcodeDigits = products.filter((p) => digitsOnlyImportKey(p.barcode || '') === wantDigits);
+  if (barcodeDigits.length > 0) return oneImportProduct(barcodeDigits, branchId);
 
   return undefined;
 }
 
-/** Resolve product for stock-entry import (code, then optional description). */
+/** Resolve product for stock-entry import. Code and barcode only — no name fallback. */
 export function findProductForStockEntryImport(
   products: Product[],
   codigo: string,
   branchId: string,
-  descricao?: string,
+  _descricao?: string,
 ): Product | undefined {
-  const byCode = findProductByCodeOrBarcode(products, codigo, branchId);
-  if (byCode) return byCode;
-
-  const nameKey = normalizeSearchText(descricao || '');
-  if (!nameKey) return undefined;
-
-  const nameMatches = products.filter((p) => normalizeSearchText(p.name) === nameKey);
-  if (nameMatches.length === 0) {
-    const partial = products.filter((p) => normalizeSearchText(p.name).includes(nameKey));
-    if (partial.length === 1) return partial[0];
-    return undefined;
-  }
-  return dedupeProductsBySku(nameMatches, branchId)[0];
+  const code = String(codigo || '').trim();
+  if (!code) return undefined;
+  return findProductByCodeOrBarcode(products, code, branchId);
 }
 
 export function remapLineProductIdsForBranch<

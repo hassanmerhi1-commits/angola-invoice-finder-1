@@ -494,9 +494,14 @@ export async function generateA4InvoiceHTML(
       <div class="payment-info">
         <div class="payment-box">
           <div class="payment-label">Forma de Pagamento</div>
-          <div class="payment-value">${paymentMethodLabels[sale.paymentMethod]}</div>
+          <div class="payment-value">${paymentMethodLabels[sale.paymentMethod] || sale.paymentMethod || ''}</div>
+          ${sale.paymentMethod === 'mixed' && sale.payments?.length ? sale.payments.map((p) => `
+          <div style="display: flex; justify-content: space-between; font-size: 12px;">
+            <span>${paymentMethodLabels[p.method] || p.method}</span>
+            <span>${formatMoney(Number(p.amount) || 0)} Kz</span>
+          </div>`).join('') : ''}
         </div>
-        ${sale.paymentMethod === 'cash' && sale.change > 0 ? `
+        ${(sale.paymentMethod === 'cash' || sale.paymentMethod === 'mixed') && sale.change > 0 ? `
         <div class="payment-box" style="margin-top: 10px;">
           <div style="display: flex; justify-content: space-between;">
             <div>

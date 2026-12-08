@@ -32,8 +32,6 @@ import {
   Save,
   AlertCircle,
   ClipboardList,
-  ShoppingCart,
-  ArrowRightLeft,
   Package,
   RotateCcw,
   Loader2,
@@ -55,11 +53,12 @@ import {
 import type { Caixa, BankAccount } from '@/types/accounting';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
-import { cn } from '@/lib/utils';
+import { cn, generateId } from '@/lib/utils';
 import {
   parseStockEntryExcelFile,
   downloadStockEntryImportTemplate,
   exportStockAdjustExcel,
+  roundStockQuantity,
   type ExcelStockEntryLine,
 } from '@/lib/excel';
 import { ExcelImportDialog } from '@/components/import/ExcelImportDialog';
@@ -87,8 +86,6 @@ const ENTRY_CURRENCIES = ['KZ', 'USD', 'EUR'] as const;
 
 export type StockEntryReason =
   | 'adjustment'
-  | 'purchase'
-  | 'transfer_in'
   | 'initial'
   | 'correction';
 
@@ -144,14 +141,13 @@ interface StockEntryDialogProps {
       totalLandingCosts?: number;
       freightSourceAccount?: string;
       freightSourceName?: string;
+      clientRequestId?: string;
     },
   ) => void | Promise<void>;
 }
 
 const REASON_ICONS: Record<StockEntryReason, typeof PackagePlus> = {
   adjustment: ClipboardList,
-  purchase: ShoppingCart,
-  transfer_in: ArrowRightLeft,
   initial: Package,
   correction: RotateCcw,
 };
@@ -228,6 +224,8 @@ export function StockEntryDialog({
   const { branches } = useBranches();
   const [form, setForm] = useState(emptyForm);
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const entryRequestIdRef = useRef<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [pickerRowId, setPickerRowId] = useState<string | null>(null);
   const [pickerHighlightIndex, setPickerHighlightIndex] = useState(0);
@@ -555,8 +553,6 @@ export function StockEntryDialog({
       (
         [
           { value: 'adjustment' as const, label: t.stockEntryUi.reasonAdjustment },
-          { value: 'purchase' as const, label: t.stockEntryUi.reasonPurchase },
-          { value: 'transfer_in' as const, label: t.stockEntryUi.reasonTransferIn },
           { value: 'initial' as const, label: t.stockEntryUi.reasonInitial },
           { value: 'correction' as const, label: t.stockEntryUi.reasonCorrection },
         ] as const
@@ -702,6 +698,8 @@ export function StockEntryDialog({
       const picked = productsById.get(line.productId);
       if (!picked) continue;
       const product = resolveProductForEntry(picked);
+      const quantity = roundStockQuantity(line.quantity);
+      if (!(quantity > 0)) continue;
       const branchId = entryBranchId;
       items.push({
         rowId: line.rowId,
@@ -709,7 +707,7 @@ export function StockEntryDialog({
         sku: product.sku,
         name: product.name,
         unit: product.unit,
-        quantity: Math.max(1, line.quantity),
+        quantity,
         cost: Math.max(0, line.cost),
         taxRate: parseTaxRateOrNull(line.taxRate) ?? parseTaxRateOrNull(product.taxRate) ?? undefined,
         currentStock: stockAtEntryBranch(picked),
@@ -730,7 +728,7 @@ export function StockEntryDialog({
                 ...l,
                 productId: resolved.id,
                 search: '',
-                quantity: Math.max(1, l.quantity),
+                quantity: roundStockQuantity(l.quantity > 0 ? l.quantity : 1),
                 cost: l.cost > 0 ? l.cost : resolved.cost || product.cost || 0,
                 taxRate: parseTaxRateOrNull(resolved.taxRate ?? product.taxRate),
               }
@@ -790,7 +788,7 @@ export function StockEntryDialog({
     setForm((prev) => ({
       ...prev,
       lines: prev.lines.map((l) =>
-        l.rowId === rowId ? { ...l, quantity: Math.max(1, quantity) } : l,
+        l.rowId === rowId ? { ...l, quantity: roundStockQuantity(quantity) > 0 ? roundStockQuantity(quantity) : 0 } : l,
       ),
     }));
   };
@@ -837,7 +835,7 @@ export function StockEntryDialog({
           codigo,
           barcode: barcode || undefined,
           descricao: row.descricao,
-          quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 0,
+          quantidade: row.quantidade > 0 ? roundStockQuantity(row.quantidade) : 0,
           custo: Math.max(0, row.custo || 0),
         });
       });
@@ -851,7 +849,10 @@ export function StockEntryDialog({
     async (data: ExcelStockEntryLine[]) => {
       if (!entryBranchId || data.length === 0) return;
 
-      const importQty = (qty: number) => (qty > 0 ? qty : 1);
+      const importQty = (qty: number) => {
+        const rounded = roundStockQuantity(qty);
+        return rounded > 0 ? rounded : 0;
+      };
       let catalog = [...productsForImport];
 
       const matchImportRow = (list: typeof catalog, row: ExcelStockEntryLine) => {
@@ -884,12 +885,11 @@ export function StockEntryDialog({
           category: 'GERAL',
           price: 0,
           cost: Math.max(0, row.custo || 0),
-          stock: 0,
           unit: 'UN',
           isActive: true,
           branchId: entryBranchId,
         }));
-        const batch = await api.products.batchImport(payload);
+        const batch = await api.products.batchImport(payload, { insertOnly: true });
         createdCount = Number(batch.data?.imported || 0);
         // Refresh light catalog so new SKUs resolve for line fill.
         const refreshed = await loadImportCatalog(true);
@@ -1157,6 +1157,7 @@ export function StockEntryDialog({
   };
 
   const handleApply = async () => {
+    if (submitLockRef.current || submitting) return;
     if (!effectiveWarehouseId) {
       toast({
         title: t.stockEntryUi.branchRequiredTitle,
@@ -1175,8 +1176,6 @@ export function StockEntryDialog({
       return;
     }
 
-    let resolvedFreightAccount = form.freightSourceAccount;
-    let resolvedFreightName = form.freightSourceName;
     if (totalLandingCosts > 0) {
       if (form.freightPaymentSource === 'caixa' && !form.freightCaixaId) {
         toast({
@@ -1194,28 +1193,35 @@ export function StockEntryDialog({
         });
         return;
       }
-      const treasury = await resolveFreightTreasuryGl({
-        paymentSource: form.freightPaymentSource,
-        caixaId: form.freightCaixaId || undefined,
-        bankAccountId: form.freightBankAccountId || undefined,
-        branchId: entryBranchId,
-        freightSourceAccount: form.freightSourceAccount,
-        freightSourceName: form.freightSourceName,
-        caixas: freightCaixas,
-        bankAccounts: freightBankAccounts,
-      });
-      resolvedFreightAccount = treasury.accountCode;
-      resolvedFreightName = treasury.accountName;
     }
 
-    const itemsWithFreight = fulfilledItems.map((item) => ({
-      ...item,
-      freightAllocation: (item.rowId && freightAllocations[item.rowId]) || 0,
-      effectiveCost: item.cost + ((item.rowId && freightAllocations[item.rowId]) || 0),
-    }));
-
+    submitLockRef.current = true;
     setSubmitting(true);
+    if (!entryRequestIdRef.current) entryRequestIdRef.current = generateId();
     try {
+      let resolvedFreightAccount = form.freightSourceAccount;
+      let resolvedFreightName = form.freightSourceName;
+      if (totalLandingCosts > 0) {
+        const treasury = await resolveFreightTreasuryGl({
+          paymentSource: form.freightPaymentSource,
+          caixaId: form.freightCaixaId || undefined,
+          bankAccountId: form.freightBankAccountId || undefined,
+          branchId: entryBranchId,
+          freightSourceAccount: form.freightSourceAccount,
+          freightSourceName: form.freightSourceName,
+          caixas: freightCaixas,
+          bankAccounts: freightBankAccounts,
+        });
+        resolvedFreightAccount = treasury.accountCode;
+        resolvedFreightName = treasury.accountName;
+      }
+
+      const itemsWithFreight = fulfilledItems.map((item) => ({
+        ...item,
+        freightAllocation: (item.rowId && freightAllocations[item.rowId]) || 0,
+        effectiveCost: item.cost + ((item.rowId && freightAllocations[item.rowId]) || 0),
+      }));
+
       await onApplyEntry(itemsWithFreight, {
         reason: form.entryReason,
         reference: form.reference || entryNumber,
@@ -1228,7 +1234,9 @@ export function StockEntryDialog({
         totalLandingCosts,
         freightSourceAccount: totalLandingCosts > 0 ? resolvedFreightAccount : undefined,
         freightSourceName: totalLandingCosts > 0 ? resolvedFreightName : undefined,
+        clientRequestId: entryRequestIdRef.current,
       });
+      entryRequestIdRef.current = null;
       resetForm();
       onOpenChange(false);
     } catch (error) {
@@ -1238,6 +1246,7 @@ export function StockEntryDialog({
         variant: 'destructive',
       });
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1633,8 +1642,7 @@ export function StockEntryDialog({
                           ref={(el) => {
                             qtyRefs.current[line.rowId] = el;
                           }}
-                          integer
-                          min={1}
+                          min={0}
                           value={line.quantity}
                           onValueChange={(q) => updateLineQuantity(line.rowId, q)}
                           onKeyDown={(e) => handleQtyKeyDown(e, rowIndex, line.rowId)}

@@ -17,7 +17,7 @@ import { TABLE_REFRESH_EVENT } from '@/lib/realtime/tableRefreshBridge';
 import * as storage from '@/lib/storage';
 import { ensureSupplierAccount } from '@/lib/chartOfAccountsEngine';
 import { normalizeTaxRate, parseTaxRateOrNull } from '@/lib/taxUtils';
-import { applyUserBranchLockOnLogin, normalizeIsMain } from '@/lib/branchAccess';
+import { applyUserBranchLockOnLogin, branchIdsEquivalent, normalizeIsMain } from '@/lib/branchAccess';
 import { mapStockTransferRow } from '@/lib/stockTransferUtils';
 import {
   applyCanonicalSkuAggregates,
@@ -25,7 +25,7 @@ import {
   canonicalProductSku,
   dedupeProductsForDisplay,
 } from '@/lib/productDedupe';
-import { invalidateInventoryGridCacheForBranches } from '@/lib/inventoryGrid';
+import { invalidateInventoryGridCache, invalidateInventoryGridCacheForBranches } from '@/lib/inventoryGrid';
 import { normalizeCustomerNif, resolveSaleDocumentType, resolveSaleInvoiceType } from '@/lib/fiscalInvoiceType';
 import { isCreditPaymentMethod, isFiscalInvoiceNumber, isOfflineSaleStub } from '@/lib/saleOfflineGuard';
 import {
@@ -631,21 +631,14 @@ export function useProducts(branchId?: string, listOptions?: ProductsListOptions
       ...(propagatePrices ? { propagatePrices: true } : {}),
     };
     const result = await api.products.update(product.id, payload);
-    let resolved = product;
-    if (!result.data) {
-      try {
-        await storage.saveProduct(product);
-      } catch (e) {
-        console.error('[useProducts] updateProduct: API and local save failed:', e);
-        throw e instanceof Error ? e : new Error('Could not update product');
-      }
-    } else {
-      resolved = mapProduct(result.data);
-      try {
-        await storage.saveProduct(resolved, { skipProductsChangedEvent: true });
-      } catch (e) {
-        console.warn('[useProducts] local cache mirror after API update failed:', e);
-      }
+    if (result.error || !result.data) {
+      throw new Error(result.error || 'Could not update product');
+    }
+    const resolved = mapProduct(result.data);
+    try {
+      await storage.saveProduct(resolved, { skipProductsChangedEvent: true });
+    } catch (e) {
+      console.warn('[useProducts] local cache mirror after API update failed:', e);
     }
     if (options?.skipListMerge) {
       mergeSavedIntoProductList(resolved, writeGeneration);
@@ -659,15 +652,34 @@ export function useProducts(branchId?: string, listOptions?: ProductsListOptions
       applyProductList(merged, writeGeneration);
     }
     const changedBranch = resolved.branchId || branchId || 'all';
-    invalidateInventoryGridCacheForBranches([
-      resolved.branchId,
-      branchId,
-      options?.branchId,
-    ].filter(Boolean) as string[]);
+    const inputBranch = String(product.branchId || '').trim();
+    const savedBranch = String(resolved.branchId || '').trim();
+    const listedAsCatalog = (id: string) =>
+      id === 'all'
+      || (!!id && catalogBranchIds.some((catalogId) => branchIdsEquivalent(catalogId, id)));
+    // Empty branch id is the shared catalog. A main/sede id is too.
+    // A filial-only edit still drops just the saved branch and the till's branch.
+    const headOfficeEdit =
+      !!propagatePrices
+      || !inputBranch
+      || listedAsCatalog(inputBranch)
+      || listedAsCatalog(savedBranch);
+    if (headOfficeEdit) {
+      invalidateInventoryGridCache();
+      invalidateInventoryGridCacheForBranches(branches.map((row) => row.id));
+    } else {
+      invalidateInventoryGridCacheForBranches([
+        resolved.branchId,
+        branchId,
+        options?.branchId,
+      ].filter(Boolean) as string[]);
+    }
     dispatchProductsChanged(changedBranch, options);
     return resolved;
   }, [
     branchId,
+    branches,
+    catalogBranchIds,
     dispatchProductsChanged,
     applyProductList,
     fetchMergedProductList,
@@ -685,6 +697,56 @@ export function useProducts(branchId?: string, listOptions?: ProductsListOptions
   }, [refreshProducts]);
 
   return { products, productsLoading, refreshProducts, addProduct, updateProduct, deleteProduct };
+}
+
+/** AOA cents. Epsilon keeps values like 1.005 on the intended side of the float. */
+export function roundMoney(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Header amounts are the sum of per-line cents, matching what the server stores.
+ * Discount is applied to the ex-VAT base, then IVA is calculated on that base.
+ */
+export function buildSaleAmounts(cartItems: CartItem[], discountPct = 0): {
+  saleItems: SaleItem[];
+  grossSubtotal: number;
+  subtotal: number;
+  taxAmount: number;
+  total: number;
+  discountValue: number;
+  discountPct: number;
+} {
+  const pct = Number.isFinite(discountPct) ? Math.min(Math.max(discountPct, 0), 100) : 0;
+  const discountFactor = 1 - pct / 100;
+
+  const saleItems: SaleItem[] = cartItems.map((item) => {
+    const lineExVat = roundMoney(item.subtotal * discountFactor);
+    const lineTax = roundMoney(lineExVat * ((Number(item.product.taxRate) || 0) / 100));
+    return {
+      productId: item.product.id,
+      productName: item.product.name,
+      sku: item.product.sku,
+      quantity: item.quantity,
+      unitPrice: item.product.price,
+      discount: pct,
+      taxRate: item.product.taxRate,
+      taxAmount: lineTax,
+      subtotal: lineExVat,
+    };
+  });
+
+  const grossSubtotal = roundMoney(
+    cartItems.reduce((sum, item) => sum + roundMoney(item.subtotal), 0),
+  );
+  const subtotal = roundMoney(saleItems.reduce((sum, item) => sum + item.subtotal, 0));
+  const taxAmount = roundMoney(saleItems.reduce((sum, item) => sum + item.taxAmount, 0));
+  const total = roundMoney(subtotal + taxAmount);
+  const discountValue = roundMoney(Math.max(0, grossSubtotal - subtotal));
+
+  return { saleItems, grossSubtotal, subtotal, taxAmount, total, discountValue, discountPct: pct };
 }
 
 // ============================================
@@ -748,9 +810,14 @@ export function useCart() {
 
   const clearCart = useCallback(() => setItems([]), []);
 
-  const subtotal = items.reduce((sum, item) => sum + item.subtotal, 0);
-  const taxAmount = items.reduce((sum, item) => sum + item.subtotal * (item.product.taxRate / 100), 0);
-  const total = subtotal + taxAmount;
+  const subtotal = roundMoney(items.reduce((sum, item) => sum + roundMoney(item.subtotal), 0));
+  const taxAmount = roundMoney(
+    items.reduce(
+      (sum, item) => sum + roundMoney(item.subtotal * ((Number(item.product.taxRate) || 0) / 100)),
+      0,
+    ),
+  );
+  const total = roundMoney(subtotal + taxAmount);
 
   return { items, addItem, updateQuantity, setItemDiscount, repriceItem, removeItem, clearCart, subtotal, taxAmount, total };
 }
@@ -758,6 +825,78 @@ export function useCart() {
 // ============================================
 // SALES
 // ============================================
+/** City caixa rows are UUIDs. A local `session_*` placeholder must not be sent on a sale. */
+export function isUuid(value: unknown): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(value ?? '').trim(),
+  );
+}
+
+export type SplitPaymentLine = { method: string; amount: number };
+
+export type ResolvedSplitPayment = {
+  payments: SplitPaymentLine[];
+  amountPaid: number;
+  change: number;
+};
+
+export type SplitPaymentFailure = 'lines' | 'method' | 'short' | 'nonCash' | 'change';
+
+/**
+ * Server split rule: 2+ lines, each amount > 0, no credit, sum >= total - 0.01,
+ * excess (change) <= cash tender, non-cash sum <= total.
+ * `null` means the caller did not ask for a split.
+ */
+export function resolveSplitPayments(
+  payments: SplitPaymentLine[] | null | undefined,
+  total: number,
+): { ok: true; value: ResolvedSplitPayment } | { ok: false; reason: SplitPaymentFailure } | null {
+  if (payments == null) return null;
+  const rows = payments
+    .map((p) => ({
+      method: String(p?.method || '').trim().toLowerCase(),
+      amount: roundMoney(Number(p?.amount)),
+    }))
+    .filter((p) => p.amount > 0);
+  if (rows.length < 2) return { ok: false, reason: 'lines' };
+  if (rows.some((p) => p.method !== 'cash' && p.method !== 'card' && p.method !== 'transfer')) {
+    return { ok: false, reason: 'method' };
+  }
+  const amountPaid = roundMoney(rows.reduce((sum, p) => sum + p.amount, 0));
+  const due = roundMoney(total);
+  const cash = roundMoney(rows.filter((p) => p.method === 'cash').reduce((sum, p) => sum + p.amount, 0));
+  const nonCash = roundMoney(amountPaid - cash);
+  const toCents = (n: number) => Math.round((n + Number.EPSILON) * 100);
+  const paidCents = toCents(amountPaid);
+  const dueCents = toCents(due);
+  const excessCents = paidCents - dueCents;
+  if (toCents(nonCash) > dueCents) return { ok: false, reason: 'nonCash' };
+  if (excessCents > toCents(cash)) return { ok: false, reason: 'change' };
+  if (paidCents < dueCents - 1) return { ok: false, reason: 'short' };
+  return {
+    ok: true,
+    value: {
+      payments: rows,
+      amountPaid,
+      change: excessCents > 0 ? roundMoney(amountPaid - due) : 0,
+    },
+  };
+}
+
+function mapSalePayments(raw: unknown): SplitPaymentLine[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const rows = raw
+    .map((p) => {
+      const row = p && typeof p === 'object' ? (p as Record<string, unknown>) : {};
+      return {
+        method: String(row.method ?? row.paymentMethod ?? row.payment_method ?? '').trim().toLowerCase(),
+        amount: roundMoney(Number(row.amount) || 0),
+      };
+    })
+    .filter((p) => p.method && p.amount > 0);
+  return rows.length ? rows : undefined;
+}
+
 export function mapSaleRow(s: any): Sale {
   const items = (s.items || []).map((i: any) => ({
     productId: i.productId || i.product_id,
@@ -790,6 +929,7 @@ export function mapSaleRow(s: any): Sale {
     paymentMethod: s.paymentMethod || s.payment_method || 'cash',
     amountPaid: Number(s.amountPaid || s.amount_paid || 0),
     change: Number(s.change || s.change_amount || 0),
+    payments: mapSalePayments(s.payments),
     customerNif: s.customerNif || s.customer_nif || '',
     customerName: s.customerName || s.customer_name || '',
     clientId: s.clientId || s.client_id || undefined,
@@ -835,14 +975,29 @@ function mergeSalesPreferIncoming(
       .map((sale) => String(sale.invoiceNumber || '').trim().toUpperCase())
       .filter(Boolean),
   );
+  const prevById = new Map(prev.map((sale) => [sale.id, sale]));
+  const prevByInvoice = new Map(
+    prev
+      .filter((sale) => String(sale.invoiceNumber || '').trim())
+      .map((sale) => [String(sale.invoiceNumber).trim().toUpperCase(), sale]),
+  );
+  // Offline stubs omit `payments`. Keep the breakdown we already sent until the server copy has it.
+  const incomingKept = incoming.map((sale) => {
+    if (sale.payments?.length) return sale;
+    if (String(sale.paymentMethod || '').toLowerCase() !== 'mixed') return sale;
+    const previous = prevById.get(sale.id)
+      || prevByInvoice.get(String(sale.invoiceNumber || '').trim().toUpperCase());
+    if (!previous?.payments?.length) return sale;
+    return { ...sale, payments: previous.payments };
+  });
   const extras = prev.filter((sale) => {
     if (ids.has(sale.id)) return false;
     const invoice = String(sale.invoiceNumber || '').trim().toUpperCase();
     if (invoice && invoices.has(invoice)) return false;
     return saleInRequestedRange(sale, dateFrom, dateTo);
   });
-  if (extras.length === 0) return incoming;
-  return [...extras, ...incoming].sort(
+  if (extras.length === 0) return incomingKept;
+  return [...extras, ...incomingKept].sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
   );
 }
@@ -1027,12 +1182,13 @@ export function useSales(
     discountPct = 0,
     clientId?: string,
     clientRequestId?: string,
+    caixaId?: string,
+    caixaSessionId?: string,
+    payments?: SplitPaymentLine[],
   ): Promise<Sale> => {
     // Whole-sale commercial discount applied to the ex-VAT base of every line, so VAT
     // is charged on the discounted base (AGT-correct). Header `discount` holds the Kz value.
-    const pct = Number.isFinite(discountPct) ? Math.min(Math.max(discountPct, 0), 100) : 0;
-    const discountFactor = 1 - pct / 100;
-
+    // Each line is rounded to cents first; the header is the sum of those lines.
     const zeroPrice = cartItems.find((item) => !(Number(item.product.price) > 0));
     if (zeroPrice) {
       throw new Error(
@@ -1040,32 +1196,21 @@ export function useSales(
       );
     }
 
-    const saleItems: SaleItem[] = cartItems.map(item => {
-      const lineExVat = item.subtotal * discountFactor;
-      return {
-        productId: item.product.id,
-        productName: item.product.name,
-        sku: item.product.sku,
-        quantity: item.quantity,
-        unitPrice: item.product.price,
-        discount: pct,
-        taxRate: item.product.taxRate,
-        taxAmount: lineExVat * (item.product.taxRate / 100),
-        subtotal: lineExVat,
-      };
-    });
-
-    const grossSubtotal = cartItems.reduce((sum, item) => sum + item.subtotal, 0);
-    const subtotal = saleItems.reduce((sum, item) => sum + item.subtotal, 0);
-    const taxAmount = saleItems.reduce((sum, item) => sum + item.taxAmount, 0);
-    const total = subtotal + taxAmount;
-    const discountValue = grossSubtotal - subtotal;
+    const { saleItems, subtotal, taxAmount, total, discountValue } = buildSaleAmounts(cartItems, discountPct);
+    const split = payments && payments.length > 0 ? resolveSplitPayments(payments, total) : null;
+    if (split && !split.ok) {
+      throw new Error(t.checkoutUi.splitRejected);
+    }
+    const method: Sale['paymentMethod'] = split?.ok ? 'mixed' : paymentMethod;
+    const paid = split?.ok ? split.value.amountPaid : roundMoney(amountPaid);
+    const change = split?.ok ? split.value.change : roundMoney(paid - total);
+    const splitPayments = split?.ok ? split.value.payments : undefined;
 
     const normalizedCustomerNif = customerNif ? normalizeCustomerNif(customerNif) : undefined;
 
     const invoiceType = resolveSaleInvoiceType({
       customerNif: normalizedCustomerNif,
-      paymentMethod,
+      paymentMethod: method,
       total,
     });
 
@@ -1075,6 +1220,11 @@ export function useSales(
         return u?.name || '';
       } catch { return ''; }
     })();
+
+    // Only a real open-session UUID is stored. The same body is what the offline
+    // outbox queues, so a session_* placeholder never rides along.
+    const shiftSessionId = isUuid(caixaSessionId) ? String(caixaSessionId).trim() : undefined;
+    const shiftCaixaId = shiftSessionId && isUuid(caixaId) ? String(caixaId).trim() : undefined;
 
     const apiResult = await api.sales.create({
       branchId,
@@ -1086,13 +1236,16 @@ export function useSales(
       taxAmount,
       discount: discountValue,
       total,
-      paymentMethod,
-      amountPaid,
-      change: amountPaid - total,
+      paymentMethod: method,
+      amountPaid: paid,
+      change,
+      ...(splitPayments ? { payments: splitPayments } : {}),
       customerNif: normalizedCustomerNif,
       customerName,
       clientId,
       clientRequestId,
+      ...(shiftCaixaId ? { caixaId: shiftCaixaId } : {}),
+      ...(shiftSessionId ? { caixaSessionId: shiftSessionId } : {}),
     });
 
     if (!apiResult.data) {
@@ -1100,7 +1253,7 @@ export function useSales(
       throw new Error(apiResult.error || t.erpUi.processSaleFailed);
     }
 
-    if (isCreditPaymentMethod(paymentMethod)) {
+    if (isCreditPaymentMethod(method)) {
       const row = apiResult.data as Record<string, unknown>;
       const inv = String(row.invoice_number || row.invoiceNumber || '');
       if (isOfflineSaleStub(row)) {
@@ -1122,9 +1275,10 @@ export function useSales(
       taxAmount,
       discount: discountValue,
       total,
-      paymentMethod,
-      amountPaid,
-      change: amountPaid - total,
+      paymentMethod: method,
+      amountPaid: paid,
+      change,
+      payments: mapSalePayments(apiResult.data.payments) || splitPayments,
       customerNif: normalizedCustomerNif,
       customerName,
       clientId,
@@ -2406,7 +2560,10 @@ export function useCategories() {
 
   const deleteCategory = useCallback(async (categoryId: string) => {
     const result = await api.categories.delete(categoryId);
-    if (!result.data) await storage.deleteCategory(categoryId);
+    if (result.error) {
+      if (!isDemoMode()) throw new Error(result.error);
+      await storage.deleteCategory(categoryId);
+    }
     await refreshCategories();
   }, [refreshCategories]);
 

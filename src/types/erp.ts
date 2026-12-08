@@ -96,6 +96,8 @@ export interface Sale {
   paymentMethod: 'cash' | 'card' | 'transfer' | 'mixed' | 'credit';
   amountPaid: number;
   change: number;
+  /** Split tender. Absent on single-method sales. `credit` is not a split line. */
+  payments?: { method: string; amount: number }[];
   customerNif?: string;
   customerName?: string;
   /** Registered ERP client id (required for on-account / credit sales). */

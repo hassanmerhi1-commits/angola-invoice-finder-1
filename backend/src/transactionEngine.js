@@ -39,6 +39,7 @@ const { requireBranchCaixaGlAccountCode } = require('./lib/resolveBranchCaixaGlA
 const {
   buildStockAdjustmentJournalLines,
   buildPaymentJournalLines,
+  buildTransferReceiveJournalLines,
 } = require('./lib/postingContract');
 const {
   resolveBranchSalesAccountCode,
@@ -49,6 +50,7 @@ const { resolveBankGlForTreasury } = require('./lib/bankGlAccounts');
 const { runInSavepoint, runOptionalInSavepoint } = require('./lib/pgSavepoint');
 const { taxCodeForRate } = require('./taxDefaults');
 const { resolveSaleJournalAmounts } = require('./lib/saleJournalAmounts');
+const { branchKeysEqual } = require('./lib/branchIdMatch');
 
 // ==================== PGC (novo com IVA) POSTING ACCOUNT CODES ====================
 // Angola Plano Geral de Contabilidade with no-dot numbering (main 11 → first sub 111).
@@ -130,6 +132,212 @@ function requirePositive(value, name) {
 
 function roundMoney(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+function roundQty(value) {
+  return Math.round((Number(value) + Number.EPSILON) * 1000) / 1000;
+}
+
+function receivedQuantityForItem(receivedQuantities, item, shipped) {
+  if (receivedQuantities == null) return shipped;
+  if (typeof receivedQuantities !== 'object') {
+    throw new Error(`Quantidade recebida inválida para ${item.product_name || item.product_id}`);
+  }
+  if (item.id != null && Object.prototype.hasOwnProperty.call(receivedQuantities, item.id)) {
+    return receivedQuantities[item.id];
+  }
+  if (item.product_id != null && Object.prototype.hasOwnProperty.call(receivedQuantities, item.product_id)) {
+    return receivedQuantities[item.product_id];
+  }
+  return shipped;
+}
+
+/** Fiscal calendar day in Angola. Do not use the UTC date of the timestamp. */
+function luandaBusinessDate(value) {
+  const parsed = value instanceof Date ? value : new Date(value);
+  const when = Number.isFinite(parsed.getTime()) ? parsed : new Date();
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Luanda' }).format(when);
+}
+
+/** Noon in Luanda as UTC. Africa/Luanda is UTC+1 all year. */
+function luandaNoonIso(ymd) {
+  return new Date(`${ymd}T11:00:00.000Z`).toISOString();
+}
+
+/**
+ * Journal date and stock_movements.created_at for an adjustment.
+ * A past day is stored at 12:00 Africa/Luanda. Today keeps the clock.
+ * A future day is clamped to now.
+ */
+function resolveAdjustmentTiming(rawDate) {
+  const today = luandaBusinessDate(new Date());
+  const parsed = normalizeSqlDate(rawDate, { allowNull: true });
+  const docDate = parsed || today;
+  if (docDate > today) {
+    return { docDate: today, movementCreatedAt: new Date().toISOString() };
+  }
+  if (docDate < today) {
+    return { docDate, movementCreatedAt: luandaNoonIso(docDate) };
+  }
+  return { docDate: today, movementCreatedAt: null };
+}
+
+class SaleClientRequestConflictError extends Error {
+  constructor(clientRequestId) {
+    super('Venda duplicada (client_request_id)');
+    this.name = 'SaleClientRequestConflictError';
+    this.code = 'SALE_CLIENT_REQUEST_CONFLICT';
+    this.clientRequestId = clientRequestId;
+  }
+}
+
+class StockAdjustmentRequestConflictError extends Error {
+  constructor(clientRequestId) {
+    super('Ajuste de stock duplicado (client_request_id)');
+    this.name = 'StockAdjustmentRequestConflictError';
+    this.code = 'STOCK_ADJUSTMENT_REQUEST_CONFLICT';
+    this.clientRequestId = clientRequestId;
+  }
+}
+
+function saleLineLabel(item) {
+  return String(
+    item?.productName || item?.product_name || item?.sku || item?.productId || item?.product_id || '?',
+  ).trim();
+}
+
+function assertSaleQuantity(item) {
+  const q = Number(item?.quantity);
+  if (!Number.isFinite(q) || q <= 0 || q >= 1e6) {
+    throw new Error(`Quantidade inválida (${saleLineLabel(item)})`);
+  }
+  return q;
+}
+
+/**
+ * Server-side line amounts. item.discount is a percent (POS whole-sale pct, or
+ * the document form's per-line pct). subtotal is ex-VAT after that discount.
+ */
+function priceSaleLines(items) {
+  const lines = [];
+  let subtotal = 0;
+  let tax = 0;
+  let gross = 0;
+  for (const item of items) {
+    const qty = roundQty(assertSaleQuantity(item));
+    const unitPrice = Number(item.unitPrice ?? item.unit_price);
+    const discPct = Number(item.discount ?? 0) || 0;
+    const taxRate = Number(item.taxRate ?? item.tax_rate ?? 0) || 0;
+    const lineEx = roundMoney(qty * unitPrice * (1 - discPct / 100));
+    const lineTax = roundMoney(lineEx * (taxRate / 100));
+    const totalsMismatch = !Number.isFinite(discPct) || discPct < 0 || discPct > 100
+      || !Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100
+      || !Number.isFinite(unitPrice)
+      || lineEx < 0;
+    if (totalsMismatch) {
+      throw new Error('Totais da venda não conferem com as linhas');
+    }
+    subtotal = roundMoney(subtotal + lineEx);
+    tax = roundMoney(tax + lineTax);
+    gross = roundMoney(gross + roundMoney(qty * unitPrice));
+    lines.push({
+      ...item,
+      quantity: qty,
+      unitPrice,
+      discount: discPct,
+      taxRate,
+      taxAmount: lineTax,
+      subtotal: lineEx,
+    });
+  }
+  return {
+    lines,
+    subtotal,
+    tax,
+    discount: roundMoney(Math.max(0, gross - subtotal)),
+    total: roundMoney(subtotal + tax),
+  };
+}
+
+async function lockProductRowsInOrder(client, productIds) {
+  const ids = [...new Set(
+    (productIds || []).map((id) => String(id || '').trim()).filter(Boolean),
+  )].sort();
+  for (const id of ids) {
+    await client.query('SELECT id FROM products WHERE id = $1 FOR UPDATE', [id]);
+  }
+}
+
+async function resolveSaleStockProductId(client, productIdOrCode, warehouseId) {
+  let pid = isUuid(productIdOrCode) ? productIdOrCode : null;
+  if (!pid && productIdOrCode) {
+    try {
+      pid = await runInSavepoint(client, 'resolve_product', () =>
+        resolveStockProductId(client, productIdOrCode, warehouseId));
+    } catch {
+      pid = null;
+    }
+  }
+  if (!pid) return null;
+  try {
+    const mainBranchIds = await loadMainBranchIds(client);
+    if (!isCatalogBranchScope(warehouseId, mainBranchIds)) {
+      const prod = await client.query('SELECT sku FROM products WHERE id = $1', [pid]);
+      const sku = String(prod.rows[0]?.sku || '').trim();
+      if (sku) {
+        const filialRow = await findProductBySkuAndBranch(client, sku, warehouseId);
+        if (filialRow?.id) return String(filialRow.id);
+      }
+    }
+  } catch {
+    /* keep the id already resolved */
+  }
+  return String(pid);
+}
+
+async function loadSalePayments(client, saleId) {
+  if (!saleId) return [];
+  try {
+    const result = await client.query(
+      `SELECT method, amount
+       FROM sale_payments
+       WHERE CAST(sale_id AS TEXT) = CAST($1 AS TEXT)
+       ORDER BY created_at ASC, id ASC`,
+      [saleId],
+    );
+    return (result.rows || []).map((row) => ({
+      method: String(row.method || '').trim().toLowerCase(),
+      amount: roundMoney(row.amount),
+    }));
+  } catch (err) {
+    if (/no such table|does not exist|42P01/i.test(String(err.message || ''))) return [];
+    throw err;
+  }
+}
+
+async function duplicateSaleResult(client, row) {
+  return {
+    id: row.id,
+    invoice_number: row.invoice_number,
+    invoice_type: row.invoice_type,
+    total: parseFloat(row.total),
+    status: row.status,
+    payment_method: row.payment_method || null,
+    amount_paid: roundMoney(row.amount_paid || 0),
+    change: roundMoney(row.change || 0),
+    payments: await loadSalePayments(client, row.id),
+    saft_hash: row.saft_hash || null,
+    atcud: row.atcud || '0',
+    duplicate: true,
+  };
+}
+
+async function findSaleByClientRequestId(client, clientReqId) {
+  const existing = await client.query(
+    'SELECT * FROM sales WHERE client_request_id = $1 LIMIT 1',
+    [clientReqId],
+  );
+  return existing.rows[0] || null;
 }
 
 function buildPurchaseReceiveCostPlan(items, receivedQuantities, totalLandingCosts) {
@@ -215,6 +423,18 @@ function productInventoryUnitCost(row) {
     return Number(row.avg_cost);
   }
   return Number(row.cost) || 0;
+}
+
+/** OUT adjustments: server cost, never the client's unitCost. Zero means "no ledger". */
+function serverAdjustmentOutUnitCost(row) {
+  if (!row) return 0;
+  const avg = Number(row.avg_cost);
+  if (row.avg_cost != null && row.avg_cost !== '' && Number.isFinite(avg) && avg > 0) return avg;
+  const cost = Number(row.cost);
+  if (row.cost != null && row.cost !== '' && Number.isFinite(cost) && cost > 0) return cost;
+  const last = Number(row.last_cost);
+  if (row.last_cost != null && row.last_cost !== '' && Number.isFinite(last) && last > 0) return last;
+  return 0;
 }
 
 /** Restore qty at current avg/cost, then keep WAC consistent (void / NC). */
@@ -309,9 +529,10 @@ async function getEntityAccountCode(client, entityType, entityId, entityName) {
 
 /** Resolve the 311xxxx client receivable leaf for a registered customer (credit sales). */
 async function resolveCustomerReceivableAccount(client, clientId) {
+  const lock = db.engine === 'postgres' ? ' FOR UPDATE' : '';
   const result = await client.query(
     `SELECT id, name, nif, credit_limit, current_balance, payment_terms_days
-     FROM clients WHERE id = $1 LIMIT 1`,
+     FROM clients WHERE id = $1 LIMIT 1${lock}`,
     [clientId],
   );
   if (result.rows.length === 0) {
@@ -450,6 +671,85 @@ async function applyWeightedAverageCostAfterIn(client, productId, quantityIn, un
   }
 }
 
+function roundAvgCost(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Number(Math.max(0, n).toFixed(4));
+}
+
+/** Undo one IN layer. curStock still includes qtyIn. Remaining <= 0 keeps the current average. */
+function weightedAverageAfterRemoval(curStock, curAvg, qtyIn, unitCostIn) {
+  const remaining = curStock - qtyIn;
+  if (!(remaining > 0)) return roundAvgCost(curAvg);
+  const next = (curStock * curAvg - qtyIn * unitCostIn) / remaining;
+  return roundAvgCost(next);
+}
+
+function currentAverageCost(row) {
+  if (!row) return 0;
+  if (row.avg_cost != null && row.avg_cost !== '' && Number.isFinite(Number(row.avg_cost))) {
+    return Number(row.avg_cost);
+  }
+  return parseFloat(row.cost) || 0;
+}
+
+/**
+ * Reverse applyWeightedAverageCostAfterIn on the same rows: the receipt product,
+ * plus other active same-SKU rows that were empty (stock <= 0) when the IN landed.
+ * Call this while stock still includes the receipt.
+ */
+async function reverseWeightedAverageCostAfterIn(client, productId, quantityIn, unitCostIn) {
+  const qty = Number(quantityIn) || 0;
+  const unit = Math.max(0, parseFloat(unitCostIn) || 0);
+  if (!(qty > 0) || !(unit > 0)) return;
+
+  const prodResult = await client.query(
+    'SELECT stock, cost, avg_cost, sku FROM products WHERE id = $1 FOR UPDATE',
+    [productId],
+  );
+  if (prodResult.rows.length === 0) return;
+
+  const row = prodResult.rows[0];
+  const nextAvg = weightedAverageAfterRemoval(
+    parseFloat(row.stock) || 0,
+    currentAverageCost(row),
+    qty,
+    unit,
+  );
+  await client.query(
+    `UPDATE products
+     SET cost = $1, avg_cost = $1, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $2`,
+    [nextAvg, productId],
+  );
+
+  const skuKey = String(row.sku || '').trim();
+  if (!skuKey) return;
+
+  const siblings = await client.query(
+    `SELECT id, stock, cost, avg_cost
+     FROM products
+     WHERE ${coalesceActiveNotZero(db, 'is_active')}
+       AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($1)
+       AND id != $2
+       AND COALESCE(stock, 0) <= 0`,
+    [skuKey, productId],
+  );
+  for (const sib of siblings.rows) {
+    const sibAvg = currentAverageCost(sib);
+    const sibNext = weightedAverageAfterRemoval(parseFloat(sib.stock) || 0, sibAvg, qty, unit);
+    if (Math.abs(sibNext - sibAvg) < 0.00005 && Math.abs(sibNext - (parseFloat(sib.cost) || 0)) < 0.00005) {
+      continue;
+    }
+    await client.query(
+      `UPDATE products
+       SET cost = $1, avg_cost = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [sibNext, sib.id],
+    );
+  }
+}
+
 /** Stamp supplier on purchased products (inventory grid "Fornecedor" column). */
 async function applyPurchaseSupplierToProducts(client, params) {
   const supplierName = String(params.supplierName || '').trim();
@@ -528,13 +828,37 @@ function normalizeStockAdjustmentReferenceType(direction, referenceType) {
  * Professional stock adjustment: movements + WAC (IN) + balanced journal in one transaction.
  * Does NOT move cash — use Payments / Purchase Invoice for supplier cash and AP.
  */
+async function resolveAdjustmentSupplier(client, supplierId, supplierName) {
+  const uuid = normalizeUuid(supplierId);
+  if (uuid) {
+    const byId = await client.query(
+      'SELECT id, name FROM suppliers WHERE id = $1 LIMIT 1',
+      [uuid],
+    );
+    if (byId.rows[0]) {
+      return {
+        id: String(byId.rows[0].id),
+        name: String(byId.rows[0].name || supplierName || '').trim(),
+      };
+    }
+  }
+  const name = String(supplierName || '').trim();
+  if (!name) return null;
+  const byName = await client.query(
+    `SELECT id, name FROM suppliers
+     WHERE LOWER(TRIM(name)) = LOWER($1)
+     LIMIT 2`,
+    [name],
+  );
+  if (byName.rows.length !== 1) return null;
+  return { id: String(byName.rows[0].id), name: String(byName.rows[0].name || name).trim() };
+}
+
 async function processStockAdjustment(client, data) {
   const {
     direction,
     warehouseId,
     referenceNumber,
-    referenceType,
-    entryDate,
     notes,
     createdBy,
     lines,
@@ -544,6 +868,20 @@ async function processStockAdjustment(client, data) {
     supplierId,
     supplierName,
   } = data;
+  const rawReferenceType = data.referenceType || data.reference_type || data.reason;
+  const rawEntryDate = data.entryDate || data.entry_date || data.date
+    || data.adjustmentDate || data.adjustment_date;
+
+  const clientRequestId = String(
+    data.clientRequestId || data.client_request_id || '',
+  ).trim() || null;
+  if (clientRequestId) {
+    if (db.engine === 'postgres') {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clientRequestId]);
+    }
+    const existing = await lookupStockAdjustmentRequest(client, clientRequestId);
+    if (existing) return existing;
+  }
 
   const normalizedDirection = String(direction || '').trim().toUpperCase();
   if (normalizedDirection !== 'IN' && normalizedDirection !== 'OUT') {
@@ -560,12 +898,28 @@ async function processStockAdjustment(client, data) {
     throw new Error(`warehouseId inválido: ${warehouseId}`);
   }
 
-  const docDate = entryDate || new Date().toISOString().split('T')[0];
+  const purchaseReason = String(rawReferenceType || '').trim().toLowerCase() === 'purchase';
+  let resolvedSupplier = null;
+  if (normalizedDirection === 'IN' && purchaseReason) {
+    if (!supplierId && !String(supplierName || '').trim()) {
+      const err = new Error('Para compras use a Factura de Compra (fornecedor obrigatório)');
+      err.status = 400;
+      throw err;
+    }
+    resolvedSupplier = await resolveAdjustmentSupplier(client, supplierId, supplierName);
+    if (!resolvedSupplier?.id) {
+      const err = new Error('Para compras use a Factura de Compra (fornecedor obrigatório)');
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  const { docDate, movementCreatedAt } = resolveAdjustmentTiming(rawEntryDate);
   await validatePeriod(client, docDate);
 
   const movementRefType = normalizeStockAdjustmentReferenceType(
     normalizedDirection,
-    referenceType
+    rawReferenceType
   );
   const documentId = randomUUID();
   const docNumber = String(referenceNumber || '').trim() || `AJ-${docDate.replace(/-/g, '')}`;
@@ -578,11 +932,12 @@ async function processStockAdjustment(client, data) {
 
   const movementIds = [];
   const touchedProductIds = new Set();
+  const warnings = [];
   let totalValue = 0;
 
   for (const line of lines) {
     const qty = requirePositive(line.quantity, 'quantity');
-    const unitCost = Math.max(0, parseFloat(line.unitCost ?? line.cost ?? 0) || 0);
+    let unitCost = Math.max(0, parseFloat(line.unitCost ?? line.cost ?? 0) || 0);
     requireParam(line.productId, 'productId');
 
     // Resolve/clone to this warehouse BEFORE posting — Adjust In must never leave stock on
@@ -592,6 +947,22 @@ async function processStockAdjustment(client, data) {
       await resolveProductForWarehouse(client, line.productId, resolvedWarehouseId),
       resolvedWarehouseId,
     );
+
+    if (normalizedDirection === 'OUT') {
+      const costRow = await client.query(
+        `SELECT name, sku, avg_cost, cost, last_cost FROM products WHERE id = $1 FOR UPDATE`,
+        [localProductId],
+      );
+      const priced = costRow.rows[0] || {};
+      unitCost = serverAdjustmentOutUnitCost(priced);
+      if (!(unitCost > 0)) {
+        const label = String(priced.name || line.productName || line.name || 'Produto').trim();
+        const sku = String(priced.sku || line.sku || '').trim();
+        warnings.push(
+          `${label}${sku ? ` (${sku})` : ''} saiu de stock sem lançamento contabilístico (custo 0)`,
+        );
+      }
+    }
 
     const movement = await recordStockMovement(client, {
       productId: localProductId,
@@ -604,6 +975,7 @@ async function processStockAdjustment(client, data) {
       referenceNumber: docNumber,
       notes: notes || '',
       createdBy: createdByUuid,
+      createdAt: movementCreatedAt,
     });
 
     movementIds.push(movement.id);
@@ -673,20 +1045,12 @@ async function processStockAdjustment(client, data) {
   totalValue = Math.round(totalValue * 100) / 100;
 
   let supplierAccountCode = '';
-  if (
-    normalizedDirection === 'IN'
-    && String(referenceType || '').toLowerCase() === 'purchase'
-  ) {
-    if (!supplierId && !supplierName) {
-      throw new Error(
-        'Stock purchase adjustment requires supplierId or supplierName so the AP leaf (321xxxxx) can be posted.',
-      );
-    }
+  if (resolvedSupplier) {
     supplierAccountCode = await resolveEntityAccountCode(
       client,
       'supplier',
-      supplierId || null,
-      supplierName || '',
+      resolvedSupplier.id,
+      resolvedSupplier.name || supplierName || '',
     );
     if (!/^321\d+$/i.test(String(supplierAccountCode || ''))) {
       throw new Error(
@@ -698,7 +1062,7 @@ async function processStockAdjustment(client, data) {
   let journalEntryId = null;
   const journalLines = buildStockAdjustmentJournalLines(
     normalizedDirection,
-    referenceType,
+    rawReferenceType,
     totalValue,
     docLabel,
     { landingCosts, freightSourceAccount, freightSourceName, supplierAccountCode },
@@ -725,6 +1089,30 @@ async function processStockAdjustment(client, data) {
       lines: journalLines,
     });
     journalEntryId = entry.id;
+  }
+
+  let openItemId = null;
+  const supplierCredit = supplierAccountCode
+    ? roundMoney(journalLines
+      .filter((line) => line.accountCode === supplierAccountCode)
+      .reduce((sum, line) => sum + (Number(line.credit) || 0), 0))
+    : 0;
+  const payableAmount = supplierCredit > 0 ? supplierCredit : totalValue;
+  if (resolvedSupplier && payableAmount > 0) {
+    const oi = await createOpenItem(client, {
+      entityType: 'supplier',
+      entityId: resolvedSupplier.id,
+      documentType: 'invoice',
+      documentId,
+      documentNumber: docNumber,
+      documentDate: docDate,
+      originalAmount: payableAmount,
+      isDebit: true,
+      branchId: resolvedWarehouseId,
+      currency: 'AOA',
+    });
+    await syncSupplierBalanceFromOpenItems(client, resolvedSupplier.id);
+    openItemId = oi.id;
   }
 
   await auditLog(client, {
@@ -773,14 +1161,100 @@ async function processStockAdjustment(client, data) {
     }));
   }
 
+  if (clientRequestId) {
+    try {
+      await client.query(
+        `INSERT INTO stock_adjustment_requests (client_request_id, document_id)
+         VALUES ($1, $2)`,
+        [clientRequestId, documentId],
+      );
+    } catch (insertErr) {
+      if (isUniqueViolation(insertErr)) {
+        throw new StockAdjustmentRequestConflictError(clientRequestId);
+      }
+      throw insertErr;
+    }
+  }
+
   return {
     documentId,
     referenceNumber: docNumber,
     movementIds,
     journalEntryId,
+    openItemId,
     totalValue,
     direction: normalizedDirection,
     productUpdates,
+    warnings,
+  };
+}
+
+async function lookupStockAdjustmentRequest(client, clientRequestId) {
+  const key = String(clientRequestId || '').trim();
+  if (!key) return null;
+  const reqRow = await client.query(
+    `SELECT document_id FROM stock_adjustment_requests WHERE client_request_id = $1 LIMIT 1`,
+    [key],
+  );
+  if (!reqRow.rows.length) return null;
+  return loadPostedStockAdjustment(client, reqRow.rows[0].document_id);
+}
+
+async function loadPostedStockAdjustment(client, documentId) {
+  const movs = await client.query(
+    `SELECT id, product_id, movement_type, quantity, unit_cost, reference_number
+     FROM stock_movements
+     WHERE reference_id = $1 AND reference_type != 'adjustment_void'
+     ORDER BY created_at`,
+    [documentId],
+  );
+  if (!movs.rows.length) return null;
+  let journalEntryId = null;
+  try {
+    const journal = await client.query(
+      `SELECT id FROM journal_entries
+       WHERE reference_id = $1 AND reference_type = 'adjustment'
+       LIMIT 1`,
+      [documentId],
+    );
+    journalEntryId = journal.rows[0]?.id || null;
+  } catch {
+    journalEntryId = null;
+  }
+  let totalValue = 0;
+  const touchedIds = [];
+  for (const row of movs.rows) {
+    totalValue += (Number(row.quantity) || 0) * (Number(row.unit_cost) || 0);
+    if (row.product_id) touchedIds.push(String(row.product_id));
+  }
+  let productUpdates = [];
+  if (touchedIds.length > 0) {
+    const placeholders = touchedIds.map((_, i) => `$${i + 1}`).join(', ');
+    const snap = await client.query(
+      `SELECT id, sku, stock, cost, avg_cost, last_cost, tax_rate
+       FROM products WHERE id IN (${placeholders})`,
+      touchedIds,
+    );
+    productUpdates = snap.rows.map((r) => ({
+      productId: String(r.id),
+      sku: r.sku != null ? String(r.sku) : '',
+      stock: Math.max(0, parseFloat(r.stock) || 0),
+      cost: parseFloat(r.cost) || 0,
+      avgCost: parseFloat(r.avg_cost) || 0,
+      lastCost: parseFloat(r.last_cost) || 0,
+      taxRate: r.tax_rate != null && r.tax_rate !== '' ? Number(r.tax_rate) : undefined,
+    }));
+  }
+  return {
+    documentId: String(documentId),
+    referenceNumber: String(movs.rows[0].reference_number || ''),
+    movementIds: movs.rows.map((r) => r.id),
+    journalEntryId,
+    totalValue: roundMoney(totalValue),
+    direction: String(movs.rows[0].movement_type || '').toUpperCase(),
+    productUpdates,
+    warnings: [],
+    duplicate: true,
   };
 }
 
@@ -794,11 +1268,33 @@ const ADJUSTMENT_VOID_REF_TYPES = new Set([
   'internal_use',
   'sample',
   'donation',
+  'purchase',
 ]);
 
 /**
  * Void a stock adjustment document: reverse movements + reverse journal (audit-safe).
  */
+async function adjustmentVoidMarkerExists(client, documentId) {
+  let marked = false;
+  await runOptionalInSavepoint(client, 'adjustment_void_lookup', async () => {
+    const row = await client.query(
+      'SELECT document_id FROM adjustment_voids WHERE document_id = $1 LIMIT 1',
+      [documentId],
+    );
+    marked = row.rows.length > 0;
+  }, (err) => {
+    if (!/adjustment_voids|no such table/i.test(String(err.message || ''))) throw err;
+  });
+  if (marked) return true;
+  const voidCheck = await client.query(
+    `SELECT id FROM stock_movements
+     WHERE reference_id = $1 AND reference_type = 'adjustment_void'
+     LIMIT 1`,
+    [documentId],
+  );
+  return voidCheck.rows.length > 0;
+}
+
 async function voidStockAdjustment(client, data) {
   const documentId = String(data.documentId || data.referenceId || '').trim();
   const voidedBy = normalizeUuid(data.voidedBy || data.createdBy);
@@ -806,15 +1302,28 @@ async function voidStockAdjustment(client, data) {
 
   if (!documentId) throw new Error('documentId é obrigatório');
 
-  const voidCheck = await client.query(
-    `SELECT id FROM stock_movements
-     WHERE reference_id = $1 AND reference_type = 'adjustment_void'
-     LIMIT 1`,
-    [documentId],
-  );
-  if (voidCheck.rows.length > 0) {
+  if (db.engine === 'postgres') {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`adjvoid:${documentId}`]);
+  }
+
+  const alreadyVoided = await adjustmentVoidMarkerExists(client, documentId);
+  if (alreadyVoided) {
     throw new Error('Este ajuste já foi anulado');
   }
+
+  await runOptionalInSavepoint(client, 'adjustment_void_marker', async () => {
+    await client.query(
+      'INSERT INTO adjustment_voids (document_id) VALUES ($1)',
+      [documentId],
+    );
+  }, (markerErr) => {
+    if (isUniqueViolation(markerErr)) {
+      throw new Error('Este ajuste já foi anulado');
+    }
+    if (!/adjustment_voids|no such table/i.test(String(markerErr.message || ''))) {
+      throw markerErr;
+    }
+  });
 
   const movResult = await client.query(
     `SELECT sm.*, p.sku, p.name AS product_name
@@ -842,12 +1351,17 @@ async function voidStockAdjustment(client, data) {
   const warehouseId = first.warehouse_id;
   const refNumber = String(first.reference_number || documentId).trim();
   const voidRefNumber = `VOID-${refNumber}`;
-  const docDate = new Date().toISOString().split('T')[0];
+  const docDate = luandaBusinessDate(new Date());
   await validatePeriod(client, docDate);
 
   const reversalIds = [];
-  for (const row of movResult.rows) {
-    const opposite = String(row.movement_type).toUpperCase() === 'IN' ? 'OUT' : 'IN';
+  // Latest receipt first: the removal formula needs stock that still includes that IN.
+  for (const row of [...movResult.rows].reverse()) {
+    const wasIn = String(row.movement_type).toUpperCase() === 'IN';
+    if (wasIn && Number(row.unit_cost) > 0) {
+      await reverseWeightedAverageCostAfterIn(client, row.product_id, row.quantity, row.unit_cost);
+    }
+    const opposite = wasIn ? 'OUT' : 'IN';
     const movement = await recordStockMovement(client, {
       productId: row.product_id,
       warehouseId: row.warehouse_id,
@@ -910,6 +1424,23 @@ async function voidStockAdjustment(client, data) {
     [documentId],
   );
 
+  const payable = await client.query(
+    `SELECT entity_id FROM open_items
+     WHERE document_id = $1 AND entity_type = 'supplier' AND status != 'cleared'`,
+    [documentId],
+  );
+  if (payable.rows.length > 0) {
+    await client.query(
+      `UPDATE open_items
+       SET remaining_amount = 0, status = 'cleared', cleared_at = CURRENT_TIMESTAMP
+       WHERE document_id = $1 AND entity_type = 'supplier' AND status != 'cleared'`,
+      [documentId],
+    );
+    for (const row of payable.rows) {
+      await syncSupplierBalanceFromOpenItems(client, row.entity_id);
+    }
+  }
+
   await auditLog(client, {
     tableName: 'stock_movements',
     recordId: documentId,
@@ -946,7 +1477,7 @@ async function replaceStockAdjustment(client, data) {
     warehouseId: data.warehouseId ?? data.warehouse_id,
     referenceNumber: data.referenceNumber ?? data.reference_number,
     referenceType: data.referenceType ?? data.reference_type,
-    entryDate: data.entryDate ?? data.entry_date,
+    entryDate: data.entryDate ?? data.entry_date ?? data.date ?? data.adjustmentDate ?? data.adjustment_date,
     notes: data.notes,
     createdBy: data.createdBy ?? data.created_by,
     lines: data.lines,
@@ -1184,17 +1715,17 @@ async function ensureOpeningStockMovement(client, productId, warehouseId, create
   const pid = String(productId || '').trim();
   if (!wh || !pid) return;
 
-  const movCount = await client.query(
-    `SELECT COUNT(*)::int AS n FROM stock_movements WHERE product_id = $1 AND warehouse_id = $2`,
-    [pid, wh],
-  );
-  if (Number(movCount.rows[0]?.n || 0) > 0) return;
-
   const prod = await client.query(
     `SELECT stock, sku FROM products WHERE id = $1 FOR UPDATE`,
     [pid],
   );
   if (prod.rows.length === 0) return;
+
+  const movCount = await client.query(
+    `SELECT COUNT(*)::int AS n FROM stock_movements WHERE product_id = $1 AND warehouse_id = $2`,
+    [pid, wh],
+  );
+  if (Number(movCount.rows[0]?.n || 0) > 0) return;
 
   let legacy = Math.max(0, parseFloat(prod.rows[0].stock || 0));
   const sku = String(prod.rows[0].sku || '').trim();
@@ -1655,10 +2186,10 @@ async function recordStockMovement(client, params) {
 
       const legacyStockResult = await client.query(
         `SELECT COALESCE(SUM(stock), 0) AS legacy_stock
-         FROM products
-         WHERE ${coalesceActiveNotZero(db, 'is_active')}
-           AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($1)
-           AND (branch_id = $2 OR branch_id IS NULL)`,
+           FROM products
+           WHERE ${coalesceActiveNotZero(db, 'is_active')}
+             AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER($1)
+             AND (branch_id = $2 OR branch_id IS NULL)`,
         [sku, resolvedWarehouseId]
       );
       const legacySkuStock = parseFloat(legacyStockResult.rows[0]?.legacy_stock || 0);
@@ -2150,6 +2681,10 @@ async function linkDocuments(client, sourceType, sourceId, sourceNumber, targetT
 // ==================== PROCESS SALE ====================
 
 const SALE_PAYMENT_METHODS = new Set(['cash', 'card', 'transfer', 'cheque', 'mixed', 'credit']);
+// Split lines use the same single-method strings processSale already posts.
+// credit and mixed are not a tender. multicaixa/mb/bank_transfer are not accepted.
+const SPLIT_PAYMENT_METHODS = new Set(['cash', 'card', 'transfer', 'cheque']);
+const SPLIT_METHOD_ORDER = ['cash', 'card', 'transfer', 'cheque'];
 
 function normalizeSalePaymentMethod(saleData) {
   const raw = saleData?.paymentMethod ?? saleData?.payment_method ?? 'cash';
@@ -2160,6 +2695,102 @@ function normalizeSalePaymentMethod(saleData) {
     );
   }
   return method;
+}
+
+/**
+ * Mixed tender: 2+ positive lines, sum covers the total, change comes only from cash,
+ * and card/transfer/cheque together cannot exceed the total.
+ * cashDebit is the amount that hits the caixa account and the open drawer (cash − change).
+ */
+function normalizeMixedPayments(saleData, totalAmount) {
+  const raw = saleData?.payments;
+  if (!Array.isArray(raw) || raw.length < 2) {
+    throw new Error('Pagamento misto exige pelo menos duas formas de pagamento');
+  }
+  const payments = [];
+  for (const entry of raw) {
+    const method = String(entry?.method || entry?.paymentMethod || '').trim().toLowerCase();
+    if (!SPLIT_PAYMENT_METHODS.has(method)) {
+      throw new Error(
+        `Pagamento misto: método inválido "${entry?.method ?? ''}". Use cash, card, transfer ou cheque.`,
+      );
+    }
+    const amount = roundMoney(Number(entry?.amount));
+    if (!(amount > 0)) {
+      throw new Error('Pagamento misto: cada valor deve ser maior que zero');
+    }
+    payments.push({ method, amount });
+  }
+  const amountPaid = roundMoney(payments.reduce((sum, payment) => sum + payment.amount, 0));
+  if (amountPaid < roundMoney(totalAmount) - 0.01) {
+    throw new Error('Valor pago inferior ao total da venda');
+  }
+  const change = roundMoney(Math.max(0, amountPaid - totalAmount));
+  const cashTendered = roundMoney(
+    payments.filter((payment) => payment.method === 'cash').reduce((sum, payment) => sum + payment.amount, 0),
+  );
+  const nonCash = roundMoney(amountPaid - cashTendered);
+  if (change > cashTendered + 0.001) {
+    throw new Error('Pagamento misto: o troco não pode ser superior ao dinheiro recebido');
+  }
+  if (nonCash > roundMoney(totalAmount) + 0.01) {
+    throw new Error('Pagamento misto: cartão, transferência e cheque não podem exceder o total');
+  }
+  const cashDebit = roundMoney(Math.max(0, totalAmount - nonCash));
+  return { payments, amountPaid, change, cashTendered, nonCash, cashDebit };
+}
+
+async function settlementAccountForSaleMethod(client, method, ctx) {
+  if (method === 'cash') {
+    return requireBranchCaixaGlAccountCode(client, {
+      branchId: ctx.branchId,
+      branchName: ctx.branchName,
+      saleId: ctx.saleId,
+      caixaId: ctx.caixaId,
+    });
+  }
+  return resolveBankGlForTreasury(client, {
+    bankAccountId: ctx.bankAccountId,
+    branchId: ctx.branchId,
+  });
+}
+
+/** One debit per tender method. Cash is net of change so the entry equals the sale total. */
+async function mixedSaleSettlementDebits(client, ctx) {
+  const grouped = new Map();
+  for (const payment of ctx.payments) {
+    grouped.set(payment.method, roundMoney((grouped.get(payment.method) || 0) + payment.amount));
+  }
+  const lines = [];
+  for (const method of SPLIT_METHOD_ORDER) {
+    if (!grouped.has(method)) continue;
+    const debit = method === 'cash' ? ctx.cashDebit : grouped.get(method);
+    if (!(debit > 0.001)) continue;
+    const accountCode = await settlementAccountForSaleMethod(client, method, ctx);
+    lines.push({
+      accountCode,
+      description: `Venda ${ctx.invoiceNumber} (${method})`,
+      debit,
+      credit: 0,
+    });
+  }
+  const posted = roundMoney(lines.reduce((sum, line) => sum + line.debit, 0));
+  if (Math.abs(posted - roundMoney(ctx.total)) > 0.01) {
+    throw new Error('Pagamento misto não fecha com o total da venda');
+  }
+  return lines;
+}
+
+async function insertSalePayments(client, saleId, payments) {
+  const base = Date.now();
+  for (let i = 0; i < payments.length; i += 1) {
+    const payment = payments[i];
+    await client.query(
+      `INSERT INTO sale_payments (id, sale_id, method, amount, created_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [randomUUID(), saleId, payment.method, payment.amount, new Date(base + i).toISOString()],
+    );
+  }
 }
 
 /** Prefer client-provided sold-at (offline queue); never invent a future clock. */
@@ -2180,32 +2811,105 @@ function resolveSaleCreatedAt(saleData) {
   return d.toISOString();
 }
 
-async function applySaleCaixaIn(client, caixaId, amount) {
+/**
+ * A valid open session on this branch wins. A caixa alone is used only when it
+ * belongs to the sale branch. Anything else is ignored so the sale still posts.
+ */
+async function resolveSaleCaixaLink(client, branchId, caixaId, caixaSessionId) {
+  const requestedSession = String(caixaSessionId || '').trim();
+  const requestedCaixa = String(caixaId || '').trim();
+  if (!requestedSession && !requestedCaixa) {
+    return { caixaId: null, caixaSessionId: null };
+  }
+
+  const found = await runOptionalInSavepoint(client, 'sale_caixa_link', async () => {
+    if (requestedSession) {
+      const row = await client.query(
+        `SELECT id, caixa_id, branch_id, status
+         FROM caixa_sessions
+         WHERE CAST(id AS TEXT) = CAST($1 AS TEXT)
+         LIMIT 1`,
+        [requestedSession],
+      );
+      const session = row.rows[0];
+      const open = String(session?.status || '').toLowerCase() === 'open';
+      const sameBranch = !!(session && branchKeysEqual(session.branch_id, branchId));
+      const caixaOk = !requestedCaixa || branchKeysEqual(session?.caixa_id, requestedCaixa);
+      if (session && open && sameBranch && caixaOk) {
+        return {
+          caixaId: session.caixa_id ? String(session.caixa_id) : null,
+          caixaSessionId: String(session.id),
+        };
+      }
+      return { caixaId: null, caixaSessionId: null };
+    }
+    const row = await client.query(
+      `SELECT id, branch_id FROM caixas WHERE CAST(id AS TEXT) = CAST($1 AS TEXT) LIMIT 1`,
+      [requestedCaixa],
+    );
+    const caixa = row.rows[0];
+    if (caixa && branchKeysEqual(caixa.branch_id, branchId)) {
+      return { caixaId: String(caixa.id), caixaSessionId: null };
+    }
+    return { caixaId: null, caixaSessionId: null };
+  }, (err) => {
+    console.warn('[SALE CAIXA] link:', err.message);
+  });
+  return found || { caixaId: null, caixaSessionId: null };
+}
+
+async function storeSaleCaixaColumns(client, saleId, caixaId, caixaSessionId) {
+  if (!caixaId && !caixaSessionId) return;
+  await runOptionalInSavepoint(client, 'sale_caixa_cols', async () => {
+    await client.query(
+      `UPDATE sales SET caixa_id = $1, caixa_session_id = $2 WHERE id = $3`,
+      [caixaId, caixaSessionId, saleId],
+    );
+  }, (err) => {
+    if (/caixa_id|caixa_session_id|no such column|42703/i.test(String(err.message || ''))) {
+      console.warn('[SALE CAIXA] columns:', err.message);
+      return;
+    }
+    throw err;
+  });
+}
+
+async function applySaleCaixaIn(client, caixaId, amount, caixaSessionId) {
   const id = String(caixaId || '').trim();
-  if (!id || !Number.isFinite(Number(amount)) || Number(amount) < 0.001) return;
+  const sessionId = String(caixaSessionId || '').trim();
+  if ((!id && !sessionId) || !Number.isFinite(Number(amount)) || Number(amount) < 0.001) return;
   const delta = Number(amount);
-  try {
-    await client.query(
-      `UPDATE caixas
-       SET current_balance = COALESCE(current_balance, 0) + $1,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2`,
-      [delta, id],
-    );
-  } catch (err) {
-    console.warn('[SALE CAIXA] register balance:', err.message);
-  }
-  try {
-    await client.query(
-      `UPDATE caixa_sessions
-       SET total_in = COALESCE(total_in, 0) + $1,
-           sales_total = COALESCE(sales_total, 0) + $1
-       WHERE CAST(caixa_id AS TEXT) = CAST($2 AS TEXT) AND status = 'open'`,
-      [delta, id],
-    );
-  } catch (err) {
-    console.warn('[SALE CAIXA] open session:', err.message);
-  }
+  // A failed drawer update must not abort the sale (Postgres marks the tx aborted).
+  await runOptionalInSavepoint(client, 'sale_caixa_in', async () => {
+    if (id) {
+      await client.query(
+        `UPDATE caixas
+         SET current_balance = COALESCE(current_balance, 0) + $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [delta, id],
+      );
+    }
+    if (sessionId) {
+      await client.query(
+        `UPDATE caixa_sessions
+         SET total_in = COALESCE(total_in, 0) + $1,
+             sales_total = COALESCE(sales_total, 0) + $1
+         WHERE CAST(id AS TEXT) = CAST($2 AS TEXT) AND status = 'open'`,
+        [delta, sessionId],
+      );
+    } else if (id) {
+      await client.query(
+        `UPDATE caixa_sessions
+         SET total_in = COALESCE(total_in, 0) + $1,
+             sales_total = COALESCE(sales_total, 0) + $1
+         WHERE CAST(caixa_id AS TEXT) = CAST($2 AS TEXT) AND status = 'open'`,
+        [delta, id],
+      );
+    }
+  }, (err) => {
+    console.warn('[SALE CAIXA] drawer:', err.message);
+  });
 }
 
 async function processSale(client, saleData) {
@@ -2220,7 +2924,10 @@ async function processSale(client, saleData) {
     parentProformaNumber, parentProformaId,
   } = saleData;
   const clientId = String(saleData.clientId || saleData.client_id || '').trim() || null;
-  const caixaId = String(saleData.caixaId || saleData.caixa_id || '').trim() || null;
+  const requestedCaixaId = String(saleData.caixaId || saleData.caixa_id || '').trim() || null;
+  const requestedCaixaSessionId = String(
+    saleData.caixaSessionId || saleData.caixa_session_id || '',
+  ).trim() || null;
   const clientReqId = clientRequestId || idempotencyKey || null;
   const salesOrderId = String(
     saleData.salesOrderId
@@ -2234,20 +2941,53 @@ async function processSale(client, saleData) {
   requireParam(cashierId, 'cashierId');
   if (!items || items.length === 0) throw new Error('Venda deve ter pelo menos um item');
   for (const item of items) {
+    assertSaleQuantity(item);
     const unitPrice = Number(item.unitPrice ?? item.unit_price);
     if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-      const label = String(
-        item.productName || item.product_name || item.sku || item.productId || item.product_id || '?',
-      ).trim();
-      throw new Error(`Preço de venda deve ser maior que zero (${label})`);
+      throw new Error(`Preço de venda deve ser maior que zero (${saleLineLabel(item)})`);
     }
   }
-  const totalAmount = requirePositive(total, 'total');
+
+  // Retry must win before stock locks or invoice allocation. The lock is held
+  // until commit so a second till waits, then sees the sale, and does not burn a number.
+  if (clientReqId) {
+    if (db.engine === 'postgres') {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(clientReqId)]);
+    }
+    const existingSale = await findSaleByClientRequestId(client, clientReqId);
+    if (existingSale) return duplicateSaleResult(client, existingSale);
+  }
+
+  const priced = priceSaleLines(items);
+  // Clients round per line (or not at all on older tills): up to 1 cent drift per line.
+  const headerTolerance = Math.max(0.05, 0.01 * priced.lines.length + 0.01);
+  if (Math.abs(roundMoney(total) - priced.total) > headerTolerance) {
+    throw new Error('Totais da venda não conferem com as linhas');
+  }
+  const totalAmount = priced.total;
   if (totalAmount <= 0) {
     throw new Error(`total deve ser maior que zero (recebido: ${total})`);
   }
+  const split = paymentMethod === 'mixed' ? normalizeMixedPayments(saleData, totalAmount) : null;
+  const paidNumber = Number(amountPaid);
+  if (paymentMethod !== 'credit' && paymentMethod !== 'mixed') {
+    if (!Number.isFinite(paidNumber) || paidNumber < totalAmount - 0.01) {
+      throw new Error('Valor pago inferior ao total da venda');
+    }
+  }
+  const amountPaidStored = split
+    ? split.amountPaid
+    : (Number.isFinite(paidNumber) ? roundMoney(paidNumber) : 0);
+  const changeStored = paymentMethod === 'credit'
+    ? 0
+    : split
+      ? split.change
+      : roundMoney(Math.max(0, amountPaidStored - totalAmount));
   const saleAmounts = resolveSaleJournalAmounts({
-    subtotal, taxAmount, discount, total: totalAmount,
+    subtotal: priced.subtotal,
+    taxAmount: priced.tax,
+    discount: priced.discount,
+    total: totalAmount,
   });
   const isCreditSale = paymentMethod === 'credit';
   if (isCreditSale) {
@@ -2255,24 +2995,44 @@ async function processSale(client, saleData) {
   }
 
   const saleCreatedAt = resolveSaleCreatedAt(saleData);
-  const today = saleCreatedAt.slice(0, 10);
+  const today = luandaBusinessDate(saleCreatedAt);
   let saleDueDate = dueDate ? String(dueDate).slice(0, 10) : today;
 
   // ── Step 0: Validate period ──
   await validatePeriod(client, today);
 
-  // If linked sales order already shipped (stock OUT on sales_order), skip stock validation + movement.
+  // Skip stock only when this branch's sales order already shipped and is not yet invoiced.
   let skipSaleStock = false;
+  let linkSalesOrder = false;
   if (salesOrderId) {
-    const shipped = await client.query(
-      `SELECT id FROM stock_movements
-       WHERE reference_type = 'sales_order'
-         AND movement_type = 'OUT'
-         AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT)
-       LIMIT 1`,
-      [salesOrderId],
-    );
-    skipSaleStock = shipped.rows.length > 0;
+    try {
+      const orderLock = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+      const so = await client.query(
+        `SELECT id, branch_id, converted_to_invoice_id
+         FROM sales_orders
+         WHERE CAST(id AS TEXT) = CAST($1 AS TEXT)${orderLock}`,
+        [salesOrderId],
+      );
+      const order = so.rows[0];
+      const linkedId = String(order?.converted_to_invoice_id || '').trim();
+      const sameBranch = !!(order && branchKeysEqual(order.branch_id, branchId));
+      if (sameBranch && !linkedId) {
+        const shipped = await client.query(
+          `SELECT id FROM stock_movements
+           WHERE reference_type = 'sales_order'
+             AND movement_type = 'OUT'
+             AND CAST(reference_id AS TEXT) = CAST($1 AS TEXT)
+           LIMIT 1`,
+          [salesOrderId],
+        );
+        skipSaleStock = shipped.rows.length > 0;
+        linkSalesOrder = true;
+      }
+    } catch (soErr) {
+      console.warn('[TX] sales order stock link:', soErr.message);
+      skipSaleStock = false;
+      linkSalesOrder = false;
+    }
   }
 
   // ── Step 1: Resolve fiscal type (number allocated after validation, before insert) ──
@@ -2296,70 +3056,42 @@ async function processSale(client, saleData) {
   const branchCodeRow = await client.query('SELECT code, name FROM branches WHERE id = $1 LIMIT 1', [branchId]);
   const branchCode = normalizeBranchCode(branchCodeRow.rows[0]?.code);
   const branchNameForGl = String(branchCodeRow.rows[0]?.name || '').trim();
+  const saleCaixa = await resolveSaleCaixaLink(
+    client,
+    branchId,
+    requestedCaixaId,
+    requestedCaixaSessionId,
+  );
+  const caixaId = saleCaixa.caixaId;
+  const caixaSessionId = saleCaixa.caixaSessionId;
   const seqKey = sequenceKeyForInvoiceType(invoiceType);
   const seqPrefix = prefixForInvoiceType(invoiceType);
   const seqScope = { branchId, branchCode };
 
-  // ── Step 2: Resolve product IDs + Validate stock BEFORE any writes (FOR UPDATE) ──
+  // ── Step 2: Resolve product IDs, lock in id order, then validate stock ──
   const resolvedItems = [];
   const cashierUuid = normalizeUuid(cashierId);
-  for (const item of items) {
-    let pid = isUuid(item.productId) ? item.productId : null;
-    const itemWarehouse = String(
-      item.warehouseId || item.warehouse_id || item.branchId || item.branch_id || '',
-    ).trim() || branchId;
-
-    if (!pid && (item.productId || item.sku)) {
-      try {
-        pid = await runInSavepoint(client, 'resolve_product', () =>
-          resolveStockProductId(client, item.productId || item.sku, itemWarehouse),
-        );
-      } catch {
-        pid = null;
-      }
-    }
-
-    let resolvedPid = pid;
-    if (pid && !skipSaleStock) {
-      const stockInfo = await getAvailableStockForSale(client, pid, itemWarehouse, cashierUuid);
-      resolvedPid = stockInfo.productId;
-      if (stockInfo.available + 0.0001 < Number(item.quantity)) {
-        throw new Error(
-          `Stock insuficiente para ${stockInfo.name}. Disponível: ${stockInfo.available}, Solicitado: ${item.quantity}`,
-        );
-      }
-    } else if (pid && skipSaleStock) {
-      try {
-        resolvedPid = await runInSavepoint(client, 'resolve_product_shipped', () =>
-          resolveStockProductId(client, pid, itemWarehouse),
-        );
-      } catch {
-        resolvedPid = pid;
-      }
-    }
-
-    resolvedItems.push({ ...item, resolvedPid, itemWarehouse });
+  const pendingLines = [];
+  for (const item of priced.lines) {
+    const itemWarehouse = branchId;
+    const pid = await resolveSaleStockProductId(client, item.productId || item.sku, itemWarehouse);
+    pendingLines.push({ item, itemWarehouse, pid });
   }
-
-  if (clientReqId) {
-    const dupClient = await client.query(
-      `SELECT id FROM sales WHERE client_request_id = $1 LIMIT 1`,
-      [clientReqId]
-    );
-    if (dupClient.rows.length > 0) {
-      const existing = await client.query(`SELECT * FROM sales WHERE id = $1`, [dupClient.rows[0].id]);
-      const row = existing.rows[0];
-      return {
-        id: row.id,
-        invoice_number: row.invoice_number,
-        invoice_type: row.invoice_type,
-        total: parseFloat(row.total),
-        status: row.status,
-        saft_hash: row.saft_hash || null,
-        atcud: row.atcud || '0',
-        duplicate: true,
-      };
+  if (!skipSaleStock) {
+    await lockProductRowsInOrder(client, pendingLines.map((line) => line.pid));
+  }
+  for (const line of pendingLines) {
+    let resolvedPid = line.pid;
+    if (line.pid && !skipSaleStock) {
+      const stockInfo = await getAvailableStockForSale(client, line.pid, line.itemWarehouse, cashierUuid);
+      resolvedPid = stockInfo.productId;
+      if (stockInfo.available + 0.0001 < Number(line.item.quantity)) {
+        throw new Error(
+          `Stock insuficiente para ${stockInfo.name}. Disponível: ${stockInfo.available}, Solicitado: ${line.item.quantity}`,
+        );
+      }
     }
+    resolvedItems.push({ ...line.item, resolvedPid, itemWarehouse: line.itemWarehouse });
   }
 
   // ── Step 3a: Allocate invoice number + insert sale header ──
@@ -2367,7 +3099,7 @@ async function processSale(client, saleData) {
   const saleId = randomUUID();
   const saleHeaderParams = [saleId, invoiceNumber, branchId, cashierId, cashierName,
     saleAmounts.netSales, saleAmounts.tax, saleAmounts.discount, totalAmount,
-    paymentMethod, amountPaid, change, normalizedCustomerNif || null, customerName,
+    paymentMethod, amountPaidStored, changeStored, normalizedCustomerNif || null, customerName,
     clientId, clientReqId, saleDueDate, invoiceType, saleCreatedAt];
 
   const insertSaleHeader = async (number) => {
@@ -2388,24 +3120,8 @@ async function processSale(client, saleData) {
     } catch (insertErr) {
       await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
       if (isUniqueViolation(insertErr) && /client_request_id/i.test(insertErr.message || '')) {
-        const existing = await client.query(
-          `SELECT * FROM sales WHERE client_request_id = $1 LIMIT 1`,
-          [clientReqId],
-        );
         await client.query(`RELEASE SAVEPOINT ${savepoint}`);
-        if (existing.rows.length > 0) {
-          const row = existing.rows[0];
-          return {
-            id: row.id,
-            invoice_number: row.invoice_number,
-            invoice_type: row.invoice_type,
-            total: parseFloat(row.total),
-            status: row.status,
-            saft_hash: row.saft_hash || null,
-            atcud: row.atcud || '0',
-            duplicate: true,
-          };
-        }
+        throw new SaleClientRequestConflictError(clientReqId);
       }
       if (isUniqueViolation(insertErr) && /invoice_number/i.test(insertErr.message || '')) {
         await client.query(`RELEASE SAVEPOINT ${savepoint}`);
@@ -2454,24 +3170,13 @@ async function processSale(client, saleData) {
   try {
     headerInsert = await insertSaleHeader(invoiceNumber);
   } catch (insertErr) {
-    if (isUniqueViolation(insertErr) && /client_request_id/i.test(insertErr.message || '')) {
-      const existing = await client.query(
-        `SELECT * FROM sales WHERE client_request_id = $1 LIMIT 1`,
-        [clientReqId],
-      );
-      if (existing.rows.length > 0) {
-        const row = existing.rows[0];
-        return {
-          id: row.id,
-          invoice_number: row.invoice_number,
-          invoice_type: row.invoice_type,
-          total: parseFloat(row.total),
-          status: row.status,
-          saft_hash: row.saft_hash || null,
-          atcud: row.atcud || '0',
-          duplicate: true,
-        };
-      }
+    if (
+      insertErr?.code === 'SALE_CLIENT_REQUEST_CONFLICT'
+      || (isUniqueViolation(insertErr) && /client_request_id/i.test(insertErr.message || ''))
+    ) {
+      throw insertErr?.code === 'SALE_CLIENT_REQUEST_CONFLICT'
+        ? insertErr
+        : new SaleClientRequestConflictError(clientReqId);
     }
     if (isUniqueViolation(insertErr) && /invoice_number/i.test(insertErr.message || '')) {
       invoiceNumber = await allocateUniqueSaleInvoiceNumber(client, seqKey, seqPrefix, seqScope);
@@ -2483,6 +3188,28 @@ async function processSale(client, saleData) {
 
   if (headerInsert?.duplicate) {
     return headerInsert;
+  }
+
+  await storeSaleCaixaColumns(client, saleId, caixaId, caixaSessionId);
+  if (split) {
+    await insertSalePayments(client, saleId, split.payments);
+  }
+
+  if (linkSalesOrder) {
+    const linked = await client.query(
+      `UPDATE sales_orders
+       SET converted_to_invoice_id = $1,
+           converted_to_invoice_number = $2,
+           converted_at = CURRENT_TIMESTAMP,
+           status = 'converted',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE CAST(id AS TEXT) = CAST($3 AS TEXT)
+         AND TRIM(COALESCE(converted_to_invoice_id, '')) = ''`,
+      [saleId, invoiceNumber, salesOrderId],
+    );
+    if (!linked.rowCount) {
+      throw new Error('Encomenda de venda já está ligada a outra factura');
+    }
   }
 
   // ── Step 3b: Insert sale_items + stock ──
@@ -2537,12 +3264,18 @@ async function processSale(client, saleData) {
   }
 
   // ── Step 4: Journal entries (balanced) ──
-  let debitAccountCode = ACC.BANK;
   let creditCustomer = null;
+  const settlementCtx = {
+    branchId,
+    branchName: branchNameForGl,
+    saleId,
+    caixaId,
+    bankAccountId: saleData.bankAccountId || saleData.bank_account_id || null,
+  };
+  let settlementDebits;
 
   if (isCreditSale) {
     const resolved = await resolveCustomerReceivableAccount(client, clientId);
-    debitAccountCode = resolved.accountCode;
     creditCustomer = resolved.client;
     const creditLimit = parseFloat(creditCustomer.credit_limit) || 0;
     const currentBalance = parseFloat(creditCustomer.current_balance) || 0;
@@ -2566,25 +3299,33 @@ async function processSale(client, saleData) {
       saleDueDate = due.toISOString().slice(0, 10);
       await client.query(`UPDATE sales SET due_date = $1 WHERE id = $2`, [saleDueDate, saleId]);
     }
-  } else if (paymentMethod === 'cash') {
-    debitAccountCode = await requireBranchCaixaGlAccountCode(client, {
-      branchId,
-      branchName: branchNameForGl,
-      saleId,
-      caixaId,
+    settlementDebits = [{
+      accountCode: resolved.accountCode,
+      description: `Venda ${invoiceNumber}`,
+      debit: saleAmounts.total,
+      credit: 0,
+    }];
+  } else if (split) {
+    settlementDebits = await mixedSaleSettlementDebits(client, {
+      ...settlementCtx,
+      payments: split.payments,
+      cashDebit: split.cashDebit,
+      total: saleAmounts.total,
+      invoiceNumber,
     });
   } else {
-    // Card / transfer / multibanco — per-bank leaf when known, else branch primary bank, else 431.
-    const saleBankId = saleData.bankAccountId || saleData.bank_account_id || null;
-    debitAccountCode = await resolveBankGlForTreasury(client, {
-      bankAccountId: saleBankId,
-      branchId,
-    });
+    const methodAccount = await settlementAccountForSaleMethod(client, paymentMethod, settlementCtx);
+    settlementDebits = [{
+      accountCode: methodAccount,
+      description: `Venda ${invoiceNumber}`,
+      debit: saleAmounts.total,
+      credit: 0,
+    }];
   }
 
   const salesAccountCode = await resolveBranchSalesAccountCode(client, branchId);
   const revenueLines = [
-    { accountCode: debitAccountCode, description: `Venda ${invoiceNumber}`, debit: saleAmounts.total, credit: 0 },
+    ...settlementDebits,
     { accountCode: salesAccountCode, description: `Receita ${invoiceNumber}`, debit: 0, credit: saleAmounts.netSales },
   ];
   if (saleAmounts.tax > 0) {
@@ -2619,8 +3360,13 @@ async function processSale(client, saleData) {
     });
   }
 
-  if (paymentMethod === 'cash' && caixaId) {
-    await applySaleCaixaIn(client, caixaId, totalAmount);
+  const drawerIn = paymentMethod === 'cash'
+    ? totalAmount
+    : split
+      ? split.cashDebit
+      : 0;
+  if (drawerIn > 0.001 && (caixaId || caixaSessionId)) {
+    await applySaleCaixaIn(client, caixaId, drawerIn, caixaSessionId);
   }
 
   // ── Step 5: Open item (credit / on-account sales only) ──
@@ -2634,41 +3380,49 @@ async function processSale(client, saleData) {
   }
 
   // Tax summary — one row per IVA rate on the sale (not a hardcoded 14%).
-  await runOptionalInSavepoint(client, 'tax_summary', async () => {
-    const byRate = new Map();
-    for (const item of items) {
-      const rate = Number(item.taxRate) || 0;
-      const base = Number(item.subtotal) || 0;
-      const tax =
-        item.taxAmount != null && item.taxAmount !== ''
-          ? Number(item.taxAmount)
-          : (base * rate) / 100;
-      const prev = byRate.get(rate) || { base: 0, tax: 0 };
-      prev.base += Number.isFinite(base) ? base : 0;
-      prev.tax += Number.isFinite(tax) ? tax : 0;
-      byRate.set(rate, prev);
+  // A missing table is tolerated on older databases. Any other failure rolls the sale back.
+  try {
+    await runInSavepoint(client, 'tax_summary', async () => {
+      const byRate = new Map();
+      for (const item of priced.lines) {
+        const rate = Number(item.taxRate) || 0;
+        const base = Number(item.subtotal) || 0;
+        const tax =
+          item.taxAmount != null && item.taxAmount !== ''
+            ? Number(item.taxAmount)
+            : (base * rate) / 100;
+        const prev = byRate.get(rate) || { base: 0, tax: 0 };
+        prev.base += Number.isFinite(base) ? base : 0;
+        prev.tax += Number.isFinite(tax) ? tax : 0;
+        byRate.set(rate, prev);
+      }
+      const year = new Date(today).getFullYear();
+      const month = new Date(today).getMonth() + 1;
+      for (const [rate, sums] of byRate) {
+        await client.query(
+          `INSERT INTO tax_summaries (id, document_type, document_id, tax_code, tax_rate, total_base, total_tax, direction, period_year, period_month)
+           VALUES ($1,'sale',$2,$3,$4,$5,$6,'output',$7,$8)`,
+          [
+            randomUUID(),
+            saleId,
+            taxCodeForRate(rate),
+            Number(rate),
+            roundMoney(sums.base),
+            roundMoney(sums.tax),
+            year,
+            month,
+          ],
+        );
+      }
+    });
+  } catch (taxErr) {
+    const taxMsg = String(taxErr?.message || taxErr);
+    if (/tax_summaries/i.test(taxMsg) && /no such table|does not exist|42P01/i.test(taxMsg)) {
+      console.warn('[TX] Tax summary skipped:', taxMsg);
+    } else {
+      throw new Error(`Resumo de IVA não foi gravado: ${taxMsg}`);
     }
-    const year = new Date(today).getFullYear();
-    const month = new Date(today).getMonth() + 1;
-    for (const [rate, sums] of byRate) {
-      await client.query(
-        `INSERT INTO tax_summaries (id, document_type, document_id, tax_code, tax_rate, total_base, total_tax, direction, period_year, period_month)
-         VALUES ($1,'sale',$2,$3,$4,$5,$6,'output',$7,$8)`,
-        [
-          randomUUID(),
-          saleId,
-          taxCodeForRate(rate),
-          Number(rate),
-          sums.base,
-          sums.tax,
-          year,
-          month,
-        ],
-      );
-    }
-  }, (e) => {
-    console.warn('[TX] Tax summary skipped:', e.message);
-  });
+  }
 
   // ── Step 6: Audit ──
   const proformaNote = parentProformaNumber
@@ -2697,6 +3451,9 @@ async function processSale(client, saleData) {
     total: totalAmount,
     status: 'completed',
     payment_method: paymentMethod,
+    amount_paid: amountPaidStored,
+    change: changeStored,
+    payments: split ? split.payments : [],
     created_at: saleCreatedAt,
   };
 }
@@ -3100,6 +3857,39 @@ async function createStockTransfer(client, data) {
   };
 }
 
+/** avg_cost, then cost, then last_cost — same order as an OUT adjustment. */
+function storedTransferUnitCost(item, fallbackCost) {
+  if (item && item.unit_cost != null && item.unit_cost !== '' && Number.isFinite(Number(item.unit_cost))) {
+    return Number(item.unit_cost);
+  }
+  return Number(fallbackCost) || 0;
+}
+
+async function readOriginTransferUnitCost(client, productId) {
+  const row = await client.query(
+    `SELECT avg_cost, cost, last_cost FROM products WHERE id = $1 FOR UPDATE`,
+    [productId],
+  );
+  return serverAdjustmentOutUnitCost(row.rows[0]);
+}
+
+async function persistTransferItemUnitCost(client, itemId, unitCost) {
+  const stored = roundAvgCost(unitCost);
+  await runOptionalInSavepoint(client, 'trf_item_cost', async () => {
+    await client.query(
+      'UPDATE stock_transfer_items SET unit_cost = $1 WHERE id = $2',
+      [stored, itemId],
+    );
+  }, (err) => {
+    if (/unit_cost|no such column|42703/i.test(String(err.message || ''))) {
+      console.warn('[TX] transfer unit_cost:', err.message);
+      return;
+    }
+    throw err;
+  });
+  return stored;
+}
+
 // ==================== PROCESS TRANSFER APPROVE (Stock OUT) ====================
 
 async function processTransferApprove(client, transferId, approvedBy) {
@@ -3126,10 +3916,13 @@ async function processTransferApprove(client, transferId, approvedBy) {
       approverUuid,
     );
 
+    const unitCost = await readOriginTransferUnitCost(client, stockInfo.productId);
+    await persistTransferItemUnitCost(client, item.id, unitCost);
+
     await recordStockMovement(client, {
       productId: stockInfo.productId,
       warehouseId: transfer.from_branch_id,
-      movementType: 'OUT', quantity: item.quantity, unitCost: 0,
+      movementType: 'OUT', quantity: item.quantity, unitCost,
       referenceType: 'transfer', referenceId: transferId,
       referenceNumber: transfer.transfer_number,
       notes: `Para ${transfer.to_branch_name}`, createdBy: approvedBy,
@@ -3153,11 +3946,39 @@ async function processTransferApprove(client, transferId, approvedBy) {
 
 // ==================== PROCESS TRANSFER RECEIVE (Stock IN) ====================
 
+/** Leaf under 261 tagged to this branch, else a non-default purchase leaf (212xxxx). */
+async function resolveBranchStockAccountForTransfer(client, branchId) {
+  const id = String(branchId || '').trim();
+  if (!id) return '';
+  const branchKey = id.replace(/-/g, '').toLowerCase();
+  const activeLeaf = db.engine === 'postgres'
+    ? 'COALESCE(is_active, true) IS TRUE AND COALESCE(is_header, false) IS NOT TRUE'
+    : '(is_active = 1 OR is_active = true OR is_active IS NULL) AND (is_header = 0 OR is_header = false OR is_header IS NULL)';
+  const tagged = await client.query(
+    `SELECT code FROM chart_of_accounts
+     WHERE ${activeLeaf}
+       AND code LIKE '261%'
+       AND code <> '261'
+       AND REPLACE(LOWER(TRIM(COALESCE(CAST(branch_id AS TEXT), ''))), '-', '') = $1
+     ORDER BY LENGTH(code) DESC, code
+     LIMIT 1`,
+    [branchKey],
+  );
+  const taggedCode = String(tagged.rows[0]?.code || '').trim();
+  if (taggedCode) return taggedCode;
+
+  const purchase = await resolveBranchPurchaseAccountCode(client, id);
+  if (purchase && purchase !== ACC.PURCHASES_MERCHANDISE && purchase !== ACC.INVENTORY_STOCK) {
+    return purchase;
+  }
+  return '';
+}
+
 async function processTransferReceive(client, transferId, receivedQuantities, receivedBy) {
   requireParam(transferId, 'transferId');
   requireParam(receivedBy, 'receivedBy');
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = luandaBusinessDate(new Date());
   await validatePeriod(client, today);
 
   const transferResult = await client.query('SELECT * FROM stock_transfers WHERE id = $1 FOR UPDATE', [transferId]);
@@ -3170,24 +3991,37 @@ async function processTransferReceive(client, transferId, receivedQuantities, re
 
   const itemsResult = await client.query('SELECT * FROM stock_transfer_items WHERE transfer_id = $1', [transferId]);
 
+  const receiptPlan = [];
+  for (const item of itemsResult.rows) {
+    const shipped = roundQty(Number(item.quantity));
+    if (!Number.isFinite(shipped) || shipped < 0) {
+      throw new Error(`Quantidade recebida inválida para ${item.product_name || item.product_id}`);
+    }
+    const receivedQty = roundQty(receivedQuantityForItem(receivedQuantities, item, shipped));
+    if (!Number.isFinite(receivedQty) || receivedQty < 0 || receivedQty > shipped + 0.0005) {
+      throw new Error(`Quantidade recebida inválida para ${item.product_name || item.product_id}`);
+    }
+    receiptPlan.push({ item, shipped, receivedQty });
+  }
+
   let totalTransferValue = 0;
 
-  for (const item of itemsResult.rows) {
-    const receivedQty = receivedQuantities?.[item.product_id] ?? item.quantity;
+  for (const entry of receiptPlan) {
+    const { item, shipped, receivedQty } = entry;
     await client.query('UPDATE stock_transfer_items SET received_quantity = $1 WHERE id = $2', [receivedQty, item.id]);
 
-    if (receivedQty > 0) {
-      // Resolve or create destination branch product by SKU
-      const sourceProduct = await client.query(
-        `SELECT id, name, sku, barcode, category, price, price2, price3, price4,
-                cost, unit, tax_rate, branch_id
-         FROM products WHERE id = $1`,
-        [item.product_id]
-      );
-      if (sourceProduct.rows.length === 0) throw new Error(`Produto de origem não encontrado: ${item.product_id}`);
-      const src = sourceProduct.rows[0];
-      const unitCost = parseFloat(src.cost) || 0;
+    const sourceProduct = await client.query(
+      `SELECT id, name, sku, barcode, category, price, price2, price3, price4,
+              cost, unit, tax_rate, branch_id
+       FROM products WHERE id = $1`,
+      [item.product_id]
+    );
+    if (sourceProduct.rows.length === 0) throw new Error(`Produto de origem não encontrado: ${item.product_id}`);
+    const src = sourceProduct.rows[0];
+    const unitCost = storedTransferUnitCost(item, parseFloat(src.cost) || 0);
+    const shortfall = roundQty(shipped - receivedQty);
 
+    if (receivedQty > 0) {
       const destProductId = await resolveOrCloneProductForBranch(
         client,
         src,
@@ -3204,6 +4038,24 @@ async function processTransferReceive(client, transferId, receivedQuantities, re
         referenceNumber: transfer.transfer_number,
         notes: `De ${transfer.from_branch_name}`, createdBy: receivedBy,
       });
+      if (unitCost > 0) {
+        await applyWeightedAverageCostAfterIn(client, destProductId, receivedQty, unitCost);
+      }
+    }
+
+    if (shortfall > 0) {
+      await recordStockMovement(client, {
+        productId: item.product_id,
+        warehouseId: transfer.from_branch_id,
+        movementType: 'IN',
+        quantity: shortfall,
+        unitCost,
+        referenceType: 'transfer',
+        referenceId: transferId,
+        referenceNumber: transfer.transfer_number,
+        notes: `Devolução à origem — quantidade não recebida ${transfer.transfer_number}`,
+        createdBy: receivedBy,
+      });
     }
   }
 
@@ -3212,18 +4064,40 @@ async function processTransferReceive(client, transferId, receivedQuantities, re
     [receivedBy, transferId]
   );
 
-  // Journal entry for internal movement
+  // Journal entry for internal movement. Same account on both sides nets to zero — skip it.
   if (totalTransferValue > 0) {
-    await ensureInventoryStockAccount(client);
-    await createJournalEntry(client, {
-      description: `Transferência ${transfer.transfer_number}`,
-      referenceType: 'transfer', referenceId: transferId,
-      branchId: transfer.from_branch_id, createdBy: receivedBy,
-      lines: [
+    let transferLines = null;
+    try {
+      const originAccount = await resolveBranchStockAccountForTransfer(client, transfer.from_branch_id);
+      const destinationAccount = await resolveBranchStockAccountForTransfer(client, transfer.to_branch_id);
+      transferLines = buildTransferReceiveJournalLines({
+        originAccount,
+        destinationAccount,
+        amount: totalTransferValue,
+        fromName: transfer.from_branch_name,
+        toName: transfer.to_branch_name,
+      });
+    } catch (accountErr) {
+      console.warn('[TX] transfer stock accounts:', accountErr.message);
+      transferLines = null;
+    }
+    if (transferLines === null) {
+      transferLines = [
         { accountCode: ACC.INVENTORY_STOCK, description: `Entrada ${transfer.to_branch_name}`, debit: totalTransferValue, credit: 0 },
         { accountCode: ACC.INVENTORY_STOCK, description: `Saída ${transfer.from_branch_name}`, debit: 0, credit: totalTransferValue },
-      ],
-    });
+      ];
+    }
+    if (transferLines.length > 0) {
+      if (transferLines.some((line) => line.accountCode === ACC.INVENTORY_STOCK)) {
+        await ensureInventoryStockAccount(client);
+      }
+      await createJournalEntry(client, {
+        description: `Transferência ${transfer.transfer_number}`,
+        referenceType: 'transfer', referenceId: transferId,
+        branchId: transfer.from_branch_id, createdBy: receivedBy,
+        lines: transferLines,
+      });
+    }
   }
 
   await auditLog(client, {
@@ -3234,6 +4108,65 @@ async function processTransferReceive(client, transferId, receivedQuantities, re
 
   console.log(`[TX ENGINE] Transfer ${transfer.transfer_number} received ✓`);
   return transfer;
+}
+
+async function processTransferCancel(client, transferId, cancelledBy) {
+  requireParam(transferId, 'transferId');
+  const transferResult = await client.query(
+    'SELECT * FROM stock_transfers WHERE id = $1 FOR UPDATE',
+    [transferId],
+  );
+  const transfer = transferResult.rows[0];
+  if (!transfer) throw new Error('Transferência não encontrada');
+  const status = String(transfer.status || '').toLowerCase();
+  if (status === 'pending') {
+    await client.query(`UPDATE stock_transfers SET status = 'cancelled' WHERE id = $1`, [transferId]);
+    return { ...transfer, status: 'cancelled' };
+  }
+  if (status !== 'in_transit') {
+    throw new Error('Só transferências pendentes ou em trânsito podem ser canceladas');
+  }
+  if (transfer.received_at) {
+    throw new Error('Transferência já recebida não pode ser cancelada');
+  }
+  const itemsResult = await client.query(
+    'SELECT * FROM stock_transfer_items WHERE transfer_id = $1',
+    [transferId],
+  );
+  for (const item of itemsResult.rows) {
+    if (Number(item.received_quantity || 0) > 0.0001) {
+      throw new Error('Transferência já recebida não pode ser cancelada');
+    }
+  }
+  await validatePeriod(client, luandaBusinessDate(new Date()));
+  for (const item of itemsResult.rows) {
+    const qty = roundQty(Number(item.quantity));
+    if (!(qty > 0)) continue;
+    const costRow = await client.query('SELECT cost FROM products WHERE id = $1', [item.product_id]);
+    const unitCost = storedTransferUnitCost(item, parseFloat(costRow.rows[0]?.cost) || 0);
+    await recordStockMovement(client, {
+      productId: item.product_id,
+      warehouseId: transfer.from_branch_id,
+      movementType: 'IN',
+      quantity: qty,
+      unitCost,
+      referenceType: 'transfer',
+      referenceId: transferId,
+      referenceNumber: transfer.transfer_number,
+      notes: `Cancelamento — devolução à origem ${transfer.transfer_number}`,
+      createdBy: cancelledBy,
+    });
+  }
+  await client.query(`UPDATE stock_transfers SET status = 'cancelled' WHERE id = $1`, [transferId]);
+  await auditLog(client, {
+    tableName: 'stock_transfers',
+    recordId: transferId,
+    action: 'void',
+    userId: cancelledBy,
+    branchId: transfer.from_branch_id,
+    description: `Cancelada transferência em trânsito ${transfer.transfer_number}`,
+  });
+  return { ...transfer, status: 'cancelled' };
 }
 
 // ==================== PROCESS PAYMENT ====================
@@ -3514,6 +4447,7 @@ module.exports = {
   createStockTransfer,
   processTransferApprove,
   processTransferReceive,
+  processTransferCancel,
   processPayment,
   processStockAdjustment,
   voidStockAdjustment,
@@ -3528,4 +4462,6 @@ module.exports = {
   buildPurchaseReceiveGlLines,
   productInventoryUnitCost,
   restoreStockAtCurrentCost,
+  luandaBusinessDate,
+  lookupStockAdjustmentRequest,
 };

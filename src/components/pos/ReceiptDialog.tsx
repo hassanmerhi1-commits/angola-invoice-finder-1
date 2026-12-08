@@ -1,5 +1,7 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { Sale, Branch } from '@/types/erp';
+import { api } from '@/lib/api/client';
+import { mapSaleRow } from '@/hooks/useERP';
 import {
   Dialog,
   DialogContent,
@@ -42,11 +44,50 @@ export function ReceiptDialog({
 }: ReceiptDialogProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [loadedSale, setLoadedSale] = useState<Sale | null>(null);
+  const [loadingLines, setLoadingLines] = useState(false);
   const receiptScrollRef = useRef<HTMLDivElement>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   const company = getCompanySettings();
   const { t, language } = useTranslation();
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
-  const taxBreakdown = sale ? taxBreakdownFromItems(sale.items) : [];
+  const saleHasLines = !!sale?.items?.length;
+  const receiptSale = saleHasLines ? sale : loadedSale;
+  const taxBreakdown = receiptSale ? taxBreakdownFromItems(receiptSale.items) : [];
+  const saleId = sale?.id ?? '';
+  const lineCount = sale?.items?.length ?? 0;
+
+  useEffect(() => {
+    if (!open || !saleId || lineCount > 0) {
+      setLoadedSale(null);
+      setLoadingLines(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingLines(true);
+    setLoadedSale(null);
+    void (async () => {
+      try {
+        const res = await api.sales.get(saleId);
+        if (cancelled) return;
+        if (res.error || !res.data) throw new Error(res.error || 'Sale not found');
+        const full = mapSaleRow(res.data);
+        if (!full.items?.length) throw new Error('Sale has no lines');
+        setLoadedSale(full);
+      } catch (e) {
+        if (cancelled) return;
+        console.error('[receipt] load sale lines failed:', e);
+        toast.error(t.posUi.shiftInvoices.loadLinesError);
+        onOpenChangeRef.current(false);
+      } finally {
+        if (!cancelled) setLoadingLines(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, saleId, lineCount, t.posUi.shiftInvoices.loadLinesError]);
 
   const scrollReceipt = useCallback((direction: 'up' | 'down') => {
     const el = receiptScrollRef.current;
@@ -58,12 +99,16 @@ export function ReceiptDialog({
   if (!sale || !branch) return null;
 
   const handlePrint = async () => {
+    if (!receiptSale?.items?.length) {
+      toast.error(t.posUi.shiftInvoices.loadLinesError);
+      return;
+    }
     setIsPrinting(true);
     try {
       const config = getPrinterConfig();
       const autoOpenDrawer = localStorage.getItem('kwanza_auto_open_drawer') !== 'false';
       
-      const result = await printReceipt(sale, branch, config, {
+      const result = await printReceipt(receiptSale, branch, config, {
         openDrawer: autoOpenDrawer,
         copies: POS_RECEIPT_COPY_LABELS.length,
         copyLabels: [...POS_RECEIPT_COPY_LABELS],
@@ -72,7 +117,7 @@ export function ReceiptDialog({
       });
       
       if (result.success) {
-        void recordSalePrint(sale, { format: 'thermal', source: 'receipt_dialog' });
+        void recordSalePrint(receiptSale, { format: 'thermal', source: 'receipt_dialog' });
         toast.success(
           result.method === 'serial' 
             ? t.receiptUi.printThermalSent
@@ -153,7 +198,10 @@ export function ReceiptDialog({
 
           {/* Items */}
           <div className="space-y-1">
-            {sale.items.map((item, idx) => {
+            {loadingLines && (
+              <p className="text-center text-gray-600">{t.posUi.shiftInvoices.loadingSale}</p>
+            )}
+            {(receiptSale?.items ?? []).map((item, idx) => {
               const grossLine = item.quantity * item.unitPrice;
               const discPct = item.discount || 0;
               return (
@@ -224,28 +272,47 @@ export function ReceiptDialog({
           <Separator className="border-dashed" />
 
           <div className="space-y-1">
-            <div className="flex justify-between">
-              <span>{t.receiptUi.payment}</span>
-              <span className="uppercase">
-                {sale.paymentMethod === 'cash'
-                  ? t.pos.cash
-                  : sale.paymentMethod === 'card'
-                    ? t.pos.card
-                    : sale.paymentMethod === 'transfer'
-                      ? t.pos.transfer
-                      : sale.paymentMethod === 'credit'
-                        ? t.pos.credit
-                        : sale.paymentMethod}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span>{t.receiptUi.received}</span>
-              <span>{sale.amountPaid.toLocaleString(locale)} Kz</span>
-            </div>
-            {sale.change > 0 && (
+            {(() => {
+              const paySale = receiptSale ?? sale;
+              const payLabel = (method: string) =>
+                method === 'cash' ? t.pos.cash
+                  : method === 'card' ? t.pos.card
+                    : method === 'transfer' ? t.pos.transfer
+                      : method === 'credit' ? t.pos.credit
+                        : method === 'mixed' ? t.pos.mixed
+                          : method;
+              const mixedParts = paySale.paymentMethod === 'mixed' && paySale.payments && paySale.payments.length >= 2
+                ? paySale.payments.filter((part) => Number(part.amount) > 0)
+                : [];
+              if (mixedParts.length >= 2) {
+                return (
+                  <>
+                    {mixedParts.map((part, index) => (
+                      <div key={`${part.method}-${index}`} className="flex justify-between">
+                        <span>{payLabel(part.method)}</span>
+                        <span>{Number(part.amount).toLocaleString(locale)} Kz</span>
+                      </div>
+                    ))}
+                  </>
+                );
+              }
+              return (
+                <>
+                  <div className="flex justify-between">
+                    <span>{t.receiptUi.payment}</span>
+                    <span className="uppercase">{payLabel(paySale.paymentMethod)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>{t.receiptUi.received}</span>
+                    <span>{paySale.amountPaid.toLocaleString(locale)} Kz</span>
+                  </div>
+                </>
+              );
+            })()}
+            {(receiptSale ?? sale).change > 0 && (
               <div className="flex justify-between font-bold">
                 <span>{t.checkoutUi.change}</span>
-                <span>{sale.change.toLocaleString(locale)} Kz</span>
+                <span>{(receiptSale ?? sale).change.toLocaleString(locale)} Kz</span>
               </div>
             )}
           </div>
@@ -321,7 +388,7 @@ export function ReceiptDialog({
             variant="outline"
             className="w-full"
             onClick={handlePrint}
-            disabled={isPrinting}
+            disabled={isPrinting || loadingLines || !receiptSale?.items?.length}
           >
             <Printer className="w-4 h-4 mr-2" />
             {isPrinting ? t.receiptUi.printing : t.receiptUi.reprintThermal}

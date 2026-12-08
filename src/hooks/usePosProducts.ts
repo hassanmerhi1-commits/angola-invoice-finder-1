@@ -80,11 +80,13 @@ export function usePosProducts() {
   const applySoldQuantities = useCallback(
     (sold: Array<{ product: Product; quantity: number }>) => {
       for (const { product, quantity } of sold) {
-        const nextStock = Math.max(0, (Number(product.stock) || 0) - quantity);
-        patchBranchRow({ ...product, stock: nextStock });
+        const currentRow = branchProducts.find((row) => row.id === product.id);
+        if (!currentRow) continue;
+        const nextStock = Math.max(0, (Number(currentRow.stock) || 0) - (Number(quantity) || 0));
+        patchBranchRow({ ...currentRow, stock: nextStock });
       }
     },
-    [patchBranchRow],
+    [branchProducts, patchBranchRow],
   );
 
   useEffect(() => {

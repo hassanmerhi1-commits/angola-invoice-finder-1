@@ -165,6 +165,9 @@ function ensureOrgHierarchyTables() {
   tryAlterAdd('sales', 'printed_at TEXT');
   tryAlterAdd('sales', 'client_id TEXT');
   tryAlterAdd('sales', "invoice_type TEXT NOT NULL DEFAULT 'FT'");
+  tryAlterAdd('sales', 'caixa_id TEXT');
+  tryAlterAdd('sales', 'caixa_session_id TEXT');
+  tryAlterAdd('stock_transfer_items', 'unit_cost REAL');
 
   try {
     sqlite.prepare(`UPDATE branches SET node_role = 'main' WHERE is_main = 1 AND (node_role IS NULL OR node_role = 'shop')`).run();
@@ -242,6 +245,58 @@ function ensureAppTablesAndColumns() {
       subtotal REAL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS sale_payments (
+      id TEXT PRIMARY KEY,
+      sale_id TEXT NOT NULL,
+      method TEXT NOT NULL,
+      amount REAL NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_sale_payments_sale_id ON sale_payments(sale_id);
+
+    CREATE TABLE IF NOT EXISTS caixas (
+      id TEXT PRIMARY KEY,
+      branch_id TEXT,
+      branch_name TEXT DEFAULT '',
+      name TEXT NOT NULL DEFAULT '',
+      opening_balance REAL NOT NULL DEFAULT 0,
+      current_balance REAL NOT NULL DEFAULT 0,
+      closing_balance REAL,
+      status TEXT NOT NULL DEFAULT 'closed',
+      petty_limit REAL DEFAULT 0,
+      daily_limit REAL DEFAULT 0,
+      requires_approval INTEGER NOT NULL DEFAULT 0,
+      opened_by TEXT DEFAULT '',
+      closed_by TEXT DEFAULT '',
+      opened_at TEXT,
+      closed_at TEXT,
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS caixa_sessions (
+      id TEXT PRIMARY KEY,
+      caixa_id TEXT,
+      branch_id TEXT,
+      date TEXT NOT NULL,
+      opening_balance REAL NOT NULL DEFAULT 0,
+      closing_balance REAL,
+      total_in REAL NOT NULL DEFAULT 0,
+      total_out REAL NOT NULL DEFAULT 0,
+      sales_total REAL NOT NULL DEFAULT 0,
+      expenses_total REAL NOT NULL DEFAULT 0,
+      adjustments REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      opened_by TEXT DEFAULT '',
+      closed_by TEXT DEFAULT '',
+      opened_at TEXT,
+      closed_at TEXT,
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_caixa_sessions_branch ON caixa_sessions(branch_id, date);
+    CREATE INDEX IF NOT EXISTS idx_caixas_branch ON caixas(branch_id);
 
     CREATE TABLE IF NOT EXISTS stock_movements (
       id TEXT PRIMARY KEY,
@@ -419,6 +474,7 @@ function ensureAppTablesAndColumns() {
       sku TEXT,
       quantity REAL DEFAULT 0,
       received_quantity REAL DEFAULT 0,
+      unit_cost REAL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 

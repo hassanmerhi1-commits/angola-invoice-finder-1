@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -62,6 +62,7 @@ export function PosPayExpenseDialog({
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const payInFlightRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -71,6 +72,7 @@ export function PosPayExpenseDialog({
     setDescription('');
     setAmount('');
     setSubmitting(false);
+    payInFlightRef.current = false;
   }, [open]);
 
   const parsedAmount = useMemo(() => {
@@ -79,32 +81,34 @@ export function PosPayExpenseDialog({
   }, [amount]);
 
   const handlePay = async () => {
-    if (!branchId || !caixaId) {
-      toast.error(t.posUi.payExpenseCaixaRequired);
-      return;
-    }
-    const name = payeeName.trim();
-    if (!name) {
-      toast.error(t.expensesUi.payeeNameRequired);
-      return;
-    }
-    const nif = payeeNif.trim();
-    if (!nif) {
-      toast.error(t.expensesUi.payeeNifRequired);
-      return;
-    }
-    const desc = description.trim();
-    if (!desc) {
-      toast.error(t.expensesUi.descriptionRequired);
-      return;
-    }
-    if (parsedAmount <= 0) {
-      toast.error(t.expensesUi.amountMustBeGreaterThanZero);
-      return;
-    }
-
-    setSubmitting(true);
+    if (payInFlightRef.current || submitting) return;
+    payInFlightRef.current = true;
     try {
+      if (!branchId || !caixaId) {
+        toast.error(t.posUi.payExpenseCaixaRequired);
+        return;
+      }
+      const name = payeeName.trim();
+      if (!name) {
+        toast.error(t.expensesUi.payeeNameRequired);
+        return;
+      }
+      const nif = payeeNif.trim();
+      if (!nif) {
+        toast.error(t.expensesUi.payeeNifRequired);
+        return;
+      }
+      const desc = description.trim();
+      if (!desc) {
+        toast.error(t.expensesUi.descriptionRequired);
+        return;
+      }
+      if (parsedAmount <= 0) {
+        toast.error(t.expensesUi.amountMustBeGreaterThanZero);
+        return;
+      }
+
+      setSubmitting(true);
       const expense = await createExpense(
         branchId,
         branchName || branchId,
@@ -153,6 +157,7 @@ export function PosPayExpenseDialog({
         description: e instanceof Error ? e.message : undefined,
       });
     } finally {
+      payInFlightRef.current = false;
       setSubmitting(false);
     }
   };

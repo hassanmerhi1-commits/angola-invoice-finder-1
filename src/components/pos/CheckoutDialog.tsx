@@ -12,13 +12,23 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Separator } from '@/components/ui/separator';
-import { Banknote, CreditCard, ArrowRightLeft, Check, Percent, ShieldCheck, Lock, FileText, Loader2 } from 'lucide-react';
+import { Banknote, CreditCard, ArrowRightLeft, Check, Percent, ShieldCheck, Lock, FileText, Loader2, Plus, X, Split } from 'lucide-react';
 import { useTranslation } from '@/i18n';
 import { resolveSaleInvoiceType, normalizeCustomerNif, fiscalInvoiceTypeLabel, fsMaxAmount } from '@/lib/fiscalInvoiceType';
 import { Badge } from '@/components/ui/badge';
 import { api } from '@/lib/api/client';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
+import { buildSaleAmounts, roundMoney, resolveSplitPayments, type SplitPaymentFailure } from '@/hooks/useERP';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+
+type SplitMethod = 'cash' | 'card' | 'transfer';
+type SplitLine = { id: string; method: SplitMethod; amount: string };
+
+const EMPTY_SPLIT_LINES: SplitLine[] = [
+  { id: '1', method: 'cash', amount: '' },
+  { id: '2', method: 'card', amount: '' },
+];
 
 interface CheckoutDialogProps {
   open: boolean;
@@ -40,6 +50,7 @@ interface CheckoutDialogProps {
     discountPct?: number,
     clientId?: string,
     clientRequestId?: string,
+    payments?: { method: string; amount: number }[],
   ) => void | Promise<void>;
 }
 
@@ -72,22 +83,27 @@ export function CheckoutDialog({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const saleInFlightRef = useRef(false);
   const checkoutRequestIdRef = useRef<string | null>(null);
+  const splitSeq = useRef(2);
+  const [splitLines, setSplitLines] = useState<SplitLine[]>(EMPTY_SPLIT_LINES);
 
   const rawPct = parseFloat(discountInput || '0');
   const discountPct = Number.isFinite(rawPct) ? Math.min(Math.max(rawPct, 0), 100) : 0;
   const appliedPct = discountApproved ? discountPct : 0;
-  const discountAmount = total * (appliedPct / 100);
-  const effectiveTotal = total - discountAmount;
-  const effectiveTax = taxAmount * (1 - appliedPct / 100);
+  // Same cent rounding as completeSale, so the amount due is what the server stores.
+  const priced = buildSaleAmounts(items, appliedPct);
+  const grossPriced = buildSaleAmounts(items, 0);
+  const effectiveTotal = priced.total;
+  const effectiveTax = priced.taxAmount;
+  const discountAmount = roundMoney(Math.max(0, grossPriced.total - effectiveTotal));
 
-  const [amountPaid, setAmountPaid] = useState<string>(total.toString());
+  const [amountPaid, setAmountPaid] = useState<string>(effectiveTotal.toFixed(2));
 
   useEffect(() => {
     if (open) {
       checkoutRequestIdRef.current = newClientRequestId();
       saleInFlightRef.current = false;
       setPaymentMethod('cash');
-      setAmountPaid(total.toString());
+      setAmountPaid(buildSaleAmounts(items, 0).total.toFixed(2));
       setCustomerNif(defaultCustomerNif || '');
       setCustomerName(defaultCustomerName || '');
       setDiscountInput('');
@@ -97,19 +113,24 @@ export function CheckoutDialog({
       setVerifying(false);
       setSubmitting(false);
       setSubmitError(null);
+      splitSeq.current = 2;
+      setSplitLines(EMPTY_SPLIT_LINES.map((line) => ({ ...line })));
     }
+    // `items` is read for the rounded total. Reset only when the dialog opens or the
+    // amount due changes — not on every cart-array identity change mid-payment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, total, defaultCustomerNif, defaultCustomerName]);
 
   // Keep the cash amount in sync with the discounted total until the cashier edits it.
   useEffect(() => {
-    setAmountPaid(effectiveTotal.toString());
+    setAmountPaid(buildSaleAmounts(items, appliedPct).total.toFixed(2));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedPct]);
 
   const handlePaymentMethodChange = (value: Sale['paymentMethod']) => {
     setPaymentMethod(value);
     if (value === 'card' || value === 'transfer') {
-      setAmountPaid(effectiveTotal.toString());
+      setAmountPaid(effectiveTotal.toFixed(2));
     } else if (value === 'credit') {
       setAmountPaid('0');
     }
@@ -157,11 +178,29 @@ export function CheckoutDialog({
 
   const paidAmount =
     paymentMethod === 'cash'
-      ? parseFloat(amountPaid || '0')
+      ? roundMoney(parseFloat(String(amountPaid).replace(',', '.')) || 0)
       : paymentMethod === 'credit'
         ? 0
         : effectiveTotal;
-  const change = paymentMethod === 'cash' ? paidAmount - effectiveTotal : 0;
+  const change = paymentMethod === 'cash' ? roundMoney(paidAmount - effectiveTotal) : 0;
+  const dueCents = Math.round((effectiveTotal + Number.EPSILON) * 100);
+  const paidCents = Math.round((paidAmount + Number.EPSILON) * 100);
+
+  const parseTender = (raw: string) => {
+    const n = parseFloat(String(raw).replace(/\s/g, '').replace(',', '.'));
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return roundMoney(n);
+  };
+  const splitEntered = splitLines.map((line) => ({
+    method: line.method,
+    amount: parseTender(line.amount),
+  }));
+  const splitResolved = paymentMethod === 'mixed'
+    ? resolveSplitPayments(splitEntered, effectiveTotal)
+    : null;
+  const splitSum = roundMoney(splitEntered.reduce((sum, line) => sum + line.amount, 0));
+  const splitRemaining = roundMoney(Math.max(0, effectiveTotal - splitSum));
+  const splitChange = splitResolved?.ok ? splitResolved.value.change : roundMoney(Math.max(0, splitSum - effectiveTotal));
   const needsAuthorization = discountPct > 0 && !discountApproved;
 
   // Credit pre-checks (server enforces the same rules; this gives feedback before submit).
@@ -185,10 +224,25 @@ export function CheckoutDialog({
     !needsAuthorization &&
     !creditBlocked &&
     (paymentMethod === 'cash'
-      ? paidAmount >= effectiveTotal
-      : paymentMethod === 'credit'
-        ? effectiveTotal > 0 && !!registeredClientId
-        : effectiveTotal > 0);
+      ? paidCents >= dueCents
+      : paymentMethod === 'mixed'
+        ? splitResolved?.ok === true
+        : paymentMethod === 'credit'
+          ? effectiveTotal > 0 && !!registeredClientId
+          : effectiveTotal > 0);
+
+  const splitReason: SplitPaymentFailure | null =
+    paymentMethod === 'mixed' && splitResolved?.ok === false ? splitResolved.reason : null;
+  const splitReasonText = splitReason === 'nonCash'
+    ? t.checkoutUi.splitNonCashOver
+    : splitReason === 'change'
+      ? t.checkoutUi.splitChangeOverCash
+      : splitReason === 'short'
+        ? t.checkoutUi.splitShort
+        : splitReason === 'lines' || splitReason === 'method'
+          ? t.checkoutUi.splitNeedLines
+          : null;
+  const showSplitReason = !!splitReasonText && splitLines.some((line) => line.amount.trim() !== '');
 
   const normalizedCustomerNif = normalizeCustomerNif(customerNif);
   const previewInvoiceType = resolveSaleInvoiceType({
@@ -199,18 +253,20 @@ export function CheckoutDialog({
 
   const handleComplete = async () => {
     if (saleInFlightRef.current || submitting) return;
+    if (paymentMethod === 'mixed' && !splitResolved?.ok) return;
     saleInFlightRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
       await onCompleteSale(
         paymentMethod,
-        paidAmount,
+        paymentMethod === 'mixed' && splitResolved?.ok ? splitResolved.value.amountPaid : paidAmount,
         normalizedCustomerNif || undefined,
         customerName || undefined,
         appliedPct,
         paymentMethod === 'credit' ? registeredClientId : undefined,
         checkoutRequestIdRef.current || undefined,
+        paymentMethod === 'mixed' && splitResolved?.ok ? splitResolved.value.payments : undefined,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -227,16 +283,39 @@ export function CheckoutDialog({
     onOpenChange(nextOpen);
   };
 
+  const updateSplitLine = (id: string, patch: Partial<SplitLine>) => {
+    setSplitLines((prev) => prev.map((line) => (line.id === id ? { ...line, ...patch } : line)));
+  };
+
+  const addSplitLine = () => {
+    splitSeq.current += 1;
+    const used = new Set(splitLines.map((line) => line.method));
+    const method: SplitMethod = (['cash', 'card', 'transfer'] as const).find((m) => !used.has(m)) || 'cash';
+    setSplitLines((prev) => [...prev, { id: String(splitSeq.current), method, amount: '' }]);
+  };
+
+  const fillSplitRest = (id: string) => {
+    const others = splitLines.reduce(
+      (sum, line) => (line.id === id ? sum : sum + parseTender(line.amount)),
+      0,
+    );
+    const rest = roundMoney(Math.max(0, effectiveTotal - others));
+    updateSplitLine(id, { amount: rest.toFixed(2) });
+  };
+
   const quickAmounts = [
     Math.ceil(effectiveTotal / 100) * 100,
     Math.ceil(effectiveTotal / 500) * 500,
     Math.ceil(effectiveTotal / 1000) * 1000,
     Math.ceil(effectiveTotal / 5000) * 5000,
-  ].filter((v, i, a) => a.indexOf(v) === i && v >= effectiveTotal).slice(0, 4);
+  ].filter((v, i, a) => a.indexOf(v) === i && v + 0.001 >= effectiveTotal).slice(0, 4);
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="flex max-h-[min(92dvh,900px)] max-w-md flex-col gap-0 overflow-hidden p-0">
+      <DialogContent className={cn(
+        'flex max-h-[min(92dvh,900px)] flex-col gap-0 overflow-hidden p-0',
+        paymentMethod === 'mixed' ? 'max-w-lg' : 'max-w-md',
+      )}>
         <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{t.checkoutUi.title}</DialogTitle>
         </DialogHeader>
@@ -328,6 +407,16 @@ export function CheckoutDialog({
                 >
                   <FileText className="mb-2 h-6 w-6" />
                   <span className="text-sm text-center">{t.pos.credit}</span>
+                </Label>
+              </div>
+              <div className="col-span-2">
+                <RadioGroupItem value="mixed" id="mixed" className="peer sr-only" />
+                <Label
+                  htmlFor="mixed"
+                  className="flex flex-row items-center justify-center gap-2 rounded-lg border-2 border-muted bg-popover p-3 hover:bg-accent hover:text-accent-foreground peer-data-[state=checked]:border-primary cursor-pointer"
+                >
+                  <Split className="h-5 w-5" />
+                  <span className="text-sm">{t.checkoutUi.splitPayment}</span>
                 </Label>
               </div>
             </RadioGroup>
@@ -457,6 +546,91 @@ export function CheckoutDialog({
             </div>
           )}
 
+          {paymentMethod === 'mixed' && (
+            <div className="space-y-3">
+              <div>
+                <Label>{t.checkoutUi.splitPayment}</Label>
+                <p className="text-xs text-muted-foreground">{t.checkoutUi.splitPaymentHint}</p>
+              </div>
+              <div className="space-y-2">
+                {splitLines.map((line) => (
+                  <div key={line.id} className="flex items-center gap-2">
+                    <Select
+                      value={line.method}
+                      onValueChange={(value) => updateSplitLine(line.id, { method: value as SplitMethod })}
+                    >
+                      <SelectTrigger className="h-10 w-[8.5rem] shrink-0">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="cash">{t.pos.cash}</SelectItem>
+                        <SelectItem value="card">{t.pos.card}</SelectItem>
+                        <SelectItem value="transfer">{t.pos.transfer}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      type="text"
+                      inputMode="decimal"
+                      autoComplete="off"
+                      value={line.amount}
+                      onChange={(e) => updateSplitLine(line.id, { amount: e.target.value })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }
+                      }}
+                      className="h-10 text-center font-semibold"
+                      placeholder="0"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-10 shrink-0"
+                      onClick={() => fillSplitRest(line.id)}
+                    >
+                      {t.checkoutUi.splitRest}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-10 w-10 shrink-0"
+                      disabled={splitLines.length <= 2}
+                      aria-label={t.checkoutUi.splitRemove}
+                      onClick={() => setSplitLines((prev) => prev.filter((row) => row.id !== line.id))}
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+              <Button type="button" variant="outline" size="sm" className="w-full" onClick={addSplitLine}>
+                <Plus className="mr-2 h-4 w-4" />
+                {t.checkoutUi.splitAdd}
+              </Button>
+              {splitRemaining > 0 ? (
+                <div className="rounded-lg bg-amber-500/10 p-3 text-center text-amber-700">
+                  <span className="text-sm">{t.checkoutUi.splitRemaining}: </span>
+                  <span className="text-xl font-bold">{splitRemaining.toLocaleString(locale)} Kz</span>
+                </div>
+              ) : splitChange > 0 ? (
+                <div className="rounded-lg bg-green-500/10 p-3 text-center text-green-600">
+                  <span className="text-sm">{t.checkoutUi.change}: </span>
+                  <span className="text-xl font-bold">{splitChange.toLocaleString(locale)} Kz</span>
+                </div>
+              ) : (
+                <div className="rounded-lg bg-green-500/10 p-3 text-center text-sm font-medium text-green-600">
+                  {t.checkoutUi.splitCovered}
+                </div>
+              )}
+              {showSplitReason && (
+                <p className="text-xs text-destructive">{splitReasonText}</p>
+              )}
+            </div>
+          )}
+
           {/* Customer Info (optional) */}
           <div className="space-y-3">
             <Label className="text-muted-foreground">{t.checkoutUi.customerInfoOptional}</Label>
@@ -482,6 +656,7 @@ export function CheckoutDialog({
             </div>
           )}
           <Button
+            type="button"
             className="h-14 w-full text-lg"
             size="lg"
             onClick={() => void handleComplete().catch(() => undefined)}

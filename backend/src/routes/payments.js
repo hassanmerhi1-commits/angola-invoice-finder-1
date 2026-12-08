@@ -6,6 +6,7 @@ const { enqueuePaymentCreated } = require('../sync/outbox');
 const { getEntityBalanceSelect } = require('../entityBalanceSql');
 const { listSupplierPayables } = require('../lib/supplierPayablesList');
 const { listCustomerReceivables } = require('../lib/customerReceivablesList');
+const { computeArAgingAsOf, computeApAgingAsOf, isPastAsOf, pickAgingAsOf } = require('../lib/agingAsOf');
 const { listChecklistDues } = require('../lib/openItemsBriefing');
 const { loadAccountStatement, listStatementParties } = require('../lib/accountStatement');
 const { requirePermission } = require('../middleware/requirePermission');
@@ -143,7 +144,10 @@ module.exports = function(broadcastTable) {
       if (scopedBranchId === undefined) {
         return res.json([]);
       }
-      const rows = await listCustomerReceivables(db, { branchId: scopedBranchId || '', sinceDays: null });
+      const asOf = pickAgingAsOf(req.query);
+      const rows = isPastAsOf(asOf)
+        ? await computeArAgingAsOf(db, { asOf, branchId: scopedBranchId || '' })
+        : await listCustomerReceivables(db, { branchId: scopedBranchId || '', sinceDays: null });
       res.json(rows);
     } catch (error) {
       console.error('[PAYMENTS RECEIVABLES ERROR]', error);
@@ -173,7 +177,10 @@ module.exports = function(broadcastTable) {
       if (scopedBranchId === undefined) {
         return res.json([]);
       }
-      const rows = await listSupplierPayables(db, { branchId: scopedBranchId || '', sinceDays: null });
+      const asOf = pickAgingAsOf(req.query);
+      const rows = isPastAsOf(asOf)
+        ? await computeApAgingAsOf(db, { asOf, branchId: scopedBranchId || '' })
+        : await listSupplierPayables(db, { branchId: scopedBranchId || '', sinceDays: null });
       res.json(rows);
     } catch (error) {
       console.error('[PAYMENTS PAYABLES ERROR]', error);

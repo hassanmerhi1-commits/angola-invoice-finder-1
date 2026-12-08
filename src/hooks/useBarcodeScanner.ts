@@ -15,6 +15,9 @@ const BARCODE_CHAR = /^[a-zA-Z0-9\-_.\/]$/;
  * those keys left only the first digit until they paused.
  */
 const SCANNER_SWALLOW_GAP_MS = 45;
+/** Average inter-key gap above this is a person, not a wedge scanner. */
+const SCANNER_AVG_GAP_MS = 50;
+const SCANNER_MIN_CHARS = 6;
 
 export function looksLikeScannedCode(value: string, minLength = 4): boolean {
   const code = String(value || '').trim();
@@ -47,7 +50,7 @@ function shouldIgnoreTarget(target: EventTarget | null): boolean {
  */
 export function useBarcodeScanner({
   onScan,
-  minLength = 4,
+  minLength = SCANNER_MIN_CHARS,
   maxDelay = 400,
   enabled = true,
 }: UseBarcodeScannerOptions) {
@@ -56,6 +59,7 @@ export function useBarcodeScanner({
   const bufferRef = useRef('');
   const lastKeyTimeRef = useRef(0);
   const burstCountRef = useRef(0);
+  const gapSumRef = useRef(0);
   const idleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -71,22 +75,35 @@ export function useBarcodeScanner({
     const reset = () => {
       bufferRef.current = '';
       burstCountRef.current = 0;
+      gapSumRef.current = 0;
       clearIdle();
+    };
+
+    const scanMinLength = Math.max(minLength, SCANNER_MIN_CHARS);
+
+    const averageGap = () => {
+      const gaps = burstCountRef.current - 1;
+      if (gaps <= 0) return Number.POSITIVE_INFINITY;
+      return gapSumRef.current / gaps;
+    };
+
+    const isScannerBurst = (code: string) => {
+      if (code.length < scanMinLength || burstCountRef.current < scanMinLength) return false;
+      return averageGap() < SCANNER_AVG_GAP_MS;
     };
 
     const commit = (code: string) => {
       const cleaned = String(code || '').trim();
       reset();
-      if (cleaned.length >= minLength) onScanRef.current(cleaned);
+      if (cleaned.length >= scanMinLength) onScanRef.current(cleaned);
     };
 
     const scheduleIdleCommit = () => {
       clearIdle();
-      if (bufferRef.current.length < 8 || burstCountRef.current < 8) return;
+      if (!isScannerBurst(bufferRef.current)) return;
       idleTimerRef.current = window.setTimeout(() => {
         idleTimerRef.current = null;
-        const code = bufferRef.current;
-        if (code.length >= 8 && burstCountRef.current >= 8) commit(code);
+        if (isScannerBurst(bufferRef.current)) commit(bufferRef.current);
       }, maxDelay + 40);
     };
 
@@ -99,14 +116,17 @@ export function useBarcodeScanner({
 
       if (event.key === 'Enter' || event.key === 'Tab') {
         const code = bufferRef.current;
-        const isBurst = burstCountRef.current >= minLength && code.length >= minLength;
-        if (isBurst) {
-          event.preventDefault();
-          event.stopPropagation();
-          commit(code);
+        const searchFocused = event.target instanceof HTMLElement
+          && !!event.target.closest('[data-pos-search]');
+        // A gun's keys average under 50ms. Slow typing in the POS search box
+        // must keep Enter so the field can add the product itself.
+        if (!isScannerBurst(code) || (searchFocused && averageGap() >= SCANNER_AVG_GAP_MS)) {
+          reset();
           return;
         }
-        reset();
+        event.preventDefault();
+        event.stopPropagation();
+        commit(code);
         return;
       }
 
@@ -121,14 +141,20 @@ export function useBarcodeScanner({
       if (gap > maxDelay) {
         bufferRef.current = char;
         burstCountRef.current = 1;
+        gapSumRef.current = 0;
       } else {
         bufferRef.current += char;
         burstCountRef.current += 1;
+        gapSumRef.current += gap;
       }
       lastKeyTimeRef.current = now;
 
       // Only a gun is this fast. Human keystrokes must reach the qty and search boxes.
-      if (burstCountRef.current >= 6 && gap <= SCANNER_SWALLOW_GAP_MS) {
+      if (
+        burstCountRef.current >= scanMinLength
+        && gap <= SCANNER_SWALLOW_GAP_MS
+        && averageGap() < SCANNER_AVG_GAP_MS
+      ) {
         event.preventDefault();
         event.stopPropagation();
       }

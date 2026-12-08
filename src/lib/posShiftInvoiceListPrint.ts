@@ -51,7 +51,13 @@ export async function printShiftInvoiceList(opts: {
         <td class="mono">${escapeHtml(sale.invoiceNumber || '')}</td>
         <td>${escapeHtml(customer)}</td>
         <td class="num">${escapeHtml(total)}</td>
-        <td>${escapeHtml(L.paymentLabel(sale.paymentMethod || ''))}</td>
+        <td>${escapeHtml(L.paymentLabel(sale.paymentMethod || ''))}${
+          sale.paymentMethod === 'mixed' && sale.payments?.length
+            ? `<br><small>${sale.payments
+              .map((p) => escapeHtml(`${L.paymentLabel(p.method)} ${(Number(p.amount) || 0).toLocaleString(locale)} Kz`))
+              .join(' · ')}</small>`
+            : ''
+        }</td>
       </tr>`;
     })
     .join('\n');

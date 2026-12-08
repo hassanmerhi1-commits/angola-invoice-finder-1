@@ -44,11 +44,13 @@ import { useBranches } from '@/hooks/useERP';
 import { useToast } from '@/hooks/use-toast';
 import { useTranslation } from '@/i18n';
 import { api } from '@/lib/api/client';
-import { cn } from '@/lib/utils';
+import { cn, generateId } from '@/lib/utils';
 import { ExcelImportDialog } from '@/components/import/ExcelImportDialog';
 import {
   parseStockEntryExcelFile,
+  downloadStockEntryImportTemplate,
   exportStockAdjustExcel,
+  roundStockQuantity,
   type ExcelStockEntryLine,
 } from '@/lib/excel';
 import {
@@ -135,6 +137,7 @@ interface StockExitDialogProps {
       branchName: string;
       currency: string;
       currencyRate: number;
+      clientRequestId?: string;
     },
   ) => void | Promise<void>;
 }
@@ -200,6 +203,8 @@ export function StockExitDialog({
   const { branches } = useBranches();
   const [form, setForm] = useState(emptyForm);
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const exitRequestIdRef = useRef<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const [pickerRowId, setPickerRowId] = useState<string | null>(null);
@@ -485,6 +490,8 @@ export function StockExitDialog({
       const product = productsById.get(line.productId);
       if (!product) continue;
       const stock = product.stock ?? 0;
+      const quantity = roundStockQuantity(Math.min(line.quantity, stock));
+      if (!(quantity > 0) || !(stock > 0)) continue;
       const branchId = exitBranchId;
       items.push({
         productId: product.id,
@@ -492,7 +499,7 @@ export function StockExitDialog({
         name: product.name,
         unit: product.unit,
         currentStock: stock,
-        quantity: Math.min(Math.max(1, line.quantity), stock),
+        quantity,
         cost: product.cost || 0,
         branchId,
         branchName: resolveBranchName(branchId),
@@ -541,7 +548,7 @@ export function StockExitDialog({
                 ...l,
                 productId: resolved.id,
                 search: '',
-                quantity: Math.min(Math.max(1, l.quantity), stock),
+                quantity: roundStockQuantity(Math.min(l.quantity > 0 ? l.quantity : Math.min(1, stock), stock)),
               }
             : l,
         );
@@ -604,10 +611,12 @@ export function StockExitDialog({
       ...prev,
       lines: prev.lines.map((l) => {
         if (l.rowId !== rowId) return l;
-        if (!l.productId) return { ...l, quantity: Math.max(1, quantity) };
+        const qty = roundStockQuantity(quantity);
+        if (!(qty > 0)) return { ...l, quantity: 0 };
+        if (!l.productId) return { ...l, quantity: qty };
         const product = productsById.get(l.productId);
         const max = product?.stock ?? 0;
-        return { ...l, quantity: Math.min(Math.max(1, quantity), max) };
+        return { ...l, quantity: max > 0 ? roundStockQuantity(Math.min(qty, max)) : qty };
       }),
     }));
   };
@@ -631,7 +640,8 @@ export function StockExitDialog({
         if (!product) unmatched += 1;
         const key = normalizeSearchText(product?.sku || row.codigo || row.barcode || '');
         if (!key) continue;
-        const qty = row.quantidade > 0 ? Math.round(row.quantidade) : 1;
+        const qty = roundStockQuantity(row.quantidade);
+        if (!(qty > 0)) continue;
         const prev = merged.get(key);
         merged.set(key, {
           productId: product?.id ?? prev?.productId ?? null,
@@ -660,7 +670,7 @@ export function StockExitDialog({
             ...lines[idx],
             productId: entry.productId,
             search: entry.search,
-            quantity: entry.productId ? Math.min(entry.quantity, Math.max(1, stock)) : entry.quantity,
+            quantity: entry.productId ? roundStockQuantity(Math.min(entry.quantity, Math.max(0, stock))) : roundStockQuantity(entry.quantity),
           };
         }
         return { ...prev, lines };
@@ -780,6 +790,7 @@ export function StockExitDialog({
     }).format(value);
 
   const handleApply = async () => {
+    if (submitLockRef.current || submitting) return;
     if (!effectiveWarehouseId) {
       toast({
         title: t.stockExitUi.branchRequiredTitle,
@@ -809,7 +820,9 @@ export function StockExitDialog({
 
     const reasonLabel = EXIT_REASONS.find((r) => r.value === form.reason)?.label || form.reason;
 
+    submitLockRef.current = true;
     setSubmitting(true);
+    if (!exitRequestIdRef.current) exitRequestIdRef.current = generateId();
     try {
       await onApplyExit(fulfilledItems, {
         reasonCode: form.reason,
@@ -821,7 +834,9 @@ export function StockExitDialog({
         branchName: selectedBranch?.name || t.stockExitUi.thisBranch,
         currency: form.currency,
         currencyRate: form.currencyRate,
+        clientRequestId: exitRequestIdRef.current,
       });
+      exitRequestIdRef.current = null;
       resetForm();
       onOpenChange(false);
     } catch (error) {
@@ -831,6 +846,7 @@ export function StockExitDialog({
         variant: 'destructive',
       });
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1129,9 +1145,8 @@ export function StockExitDialog({
                           ref={(el) => {
                             qtyRefs.current[line.rowId] = el;
                           }}
-                          integer
-                          min={1}
-                          max={product ? stock : undefined}
+                          min={0}
+                          max={product && stock > 0 ? stock : undefined}
                           value={line.quantity}
                           onValueChange={(q) => updateLineQuantity(line.rowId, q)}
                           onKeyDown={(e) => handleQtyKeyDown(e, rowIndex)}
@@ -1305,13 +1320,14 @@ export function StockExitDialog({
               codigo,
               barcode: barcode || undefined,
               descricao: row.descricao,
-              quantidade: row.quantidade > 0 ? Math.round(row.quantidade) : 0,
+              quantidade: row.quantidade > 0 ? roundStockQuantity(row.quantidade) : 0,
               custo: 0,
             });
           });
           return { valid, errors };
         }}
         onImport={handleImportFromExcel}
+        downloadTemplate={downloadStockEntryImportTemplate}
         columns={[
           { key: 'codigo', label: t.stockExitUi.colCode },
           { key: 'barcode', label: t.stockExitUi.colBarcode },

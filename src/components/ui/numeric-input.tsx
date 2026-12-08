@@ -23,7 +23,7 @@ export const NumericInput = React.forwardRef<HTMLInputElement, NumericInputProps
     React.useEffect(() => {
       setDraft((current) => {
         if (current !== null) {
-          const parsed = integer ? parseInt(current, 10) : parseFloat(current);
+          const parsed = integer ? parseInt(current, 10) : parseFloat(current.replace(',', '.'));
           if (!Number.isNaN(parsed) && parsed === value) return current;
         }
         return null;
@@ -43,10 +43,13 @@ export const NumericInput = React.forwardRef<HTMLInputElement, NumericInputProps
     const displayValue = draft !== null ? draft : String(value);
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-      const raw = e.target.value;
+      const incoming = e.target.value;
+      // Integer mode rejects a comma outright so "12," cannot become 12 followed by extra digits.
       if (integer) {
-        if (raw !== '' && !/^\d*$/.test(raw)) return;
-      } else if (raw !== '' && !/^-?\d*\.?\d*$/.test(raw)) {
+        if (incoming !== '' && !/^\d*$/.test(incoming)) return;
+      }
+      const raw = integer ? incoming : incoming.replace(/\s/g, '').replace(/,/g, '.');
+      if (!integer && raw !== '' && !/^-?\d*\.?\d*$/.test(raw)) {
         return;
       }
 
@@ -61,10 +64,11 @@ export const NumericInput = React.forwardRef<HTMLInputElement, NumericInputProps
 
     const commitDraft = () => {
       if (draft === null) return;
-      if (draft === '' || draft === '-' || draft === '.' || draft === '-.') {
+      const normalized = integer ? draft : draft.replace(/\s/g, '').replace(/,/g, '.');
+      if (normalized === '' || normalized === '-' || normalized === '.' || normalized === '-.') {
         onValueChange(min !== undefined ? min : 0);
       } else {
-        const parsed = integer ? parseInt(draft, 10) : parseFloat(draft);
+        const parsed = integer ? parseInt(normalized, 10) : parseFloat(normalized);
         if (!Number.isNaN(parsed)) onValueChange(clamp(parsed));
       }
       setDraft(null);

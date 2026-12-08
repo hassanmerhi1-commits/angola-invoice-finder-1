@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Sale, Branch, User } from '@/types/erp';
+import { api } from '@/lib/api/client';
+import { mapSaleRow } from '@/hooks/useERP';
 import type { CaixaSession } from '@/types/accounting';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -11,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Eye, RefreshCw, AlertTriangle, Printer, ListOrdered } from 'lucide-react';
+import { Eye, RefreshCw, AlertTriangle, Printer, ListOrdered, Loader2 } from 'lucide-react';
 import { useTranslation } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { withRecoveredShiftStart, shiftBusinessDate, selectPosShiftInvoices } from '@/lib/posShiftSales';
@@ -34,6 +36,20 @@ interface Props {
   issuesVersion: number;
   onRefresh?: () => void;
   onViewSale: (sale: Sale) => void;
+}
+
+/** Light shift lists omit lines. Reprint/view must not open a receipt with an empty item list. */
+async function loadSaleWithItems(sale: Sale): Promise<Sale> {
+  if (Array.isArray(sale.items) && sale.items.length > 0) return sale;
+  const res = await api.sales.get(sale.id);
+  if (res.error || !res.data) {
+    throw new Error(res.error || 'Sale not found');
+  }
+  const full = mapSaleRow(res.data);
+  if (!full.items?.length) {
+    throw new Error('Sale has no lines');
+  }
+  return { ...sale, ...full, items: full.items };
 }
 
 function statusBadgeClass(status: PosShiftSaleStatus): string {
@@ -67,6 +83,7 @@ export function PosShiftInvoicesPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [printingAll, setPrintingAll] = useState(false);
   const [printingList, setPrintingList] = useState(false);
+  const [openingSaleId, setOpeningSaleId] = useState<string | null>(null);
 
   const shiftDay = shiftBusinessDate(session);
   const shiftSales = useMemo(
@@ -133,12 +150,35 @@ export function PosShiftInvoicesPanel({
     }
   };
 
+  const handleViewSale = async (sale: Sale) => {
+    if (openingSaleId || printingAll) return;
+    setOpeningSaleId(sale.id);
+    try {
+      const full = await loadSaleWithItems(sale);
+      onViewSale(full);
+    } catch (e) {
+      console.error('[shift invoices] load sale lines failed:', e);
+      toast.error(t.posUi.shiftInvoices.loadLinesError);
+    } finally {
+      setOpeningSaleId(null);
+    }
+  };
+
   const handlePrintAll = async () => {
     if (!branch || printableSales.length === 0 || printingAll) return;
     setPrintingAll(true);
+    let withLines: Sale[];
+    try {
+      withLines = await Promise.all(printableSales.map((sale) => loadSaleWithItems(sale)));
+    } catch (e) {
+      console.error('[shift invoices] load sale lines failed:', e);
+      toast.error(t.posUi.shiftInvoices.loadLinesError);
+      setPrintingAll(false);
+      return;
+    }
     try {
       const config = getPrinterConfig();
-      const result = await printReceiptsBatch(printableSales, branch, {
+      const result = await printReceiptsBatch(withLines, branch, {
         paperWidth: config.paperWidth,
         direct: !!config.deviceName?.trim(),
         allowDialogFallback: true,
@@ -147,7 +187,7 @@ export function PosShiftInvoicesPanel({
         toast.error(t.posUi.shiftInvoices.printAllError);
         return;
       }
-      for (const sale of printableSales) {
+      for (const sale of withLines) {
         void recordSalePrint(sale, {
           format: 'thermal',
           source: 'shift_invoices_batch',
@@ -324,7 +364,27 @@ export function PosShiftInvoicesPanel({
                     <TableCell className="py-1.5 text-right font-mono whitespace-nowrap">
                       {sale.total.toLocaleString(locale)} Kz
                     </TableCell>
-                    <TableCell className="py-1.5">{paymentLabel(sale.paymentMethod)}</TableCell>
+                    <TableCell
+                      className="py-1.5"
+                      title={
+                        sale.paymentMethod === 'mixed' && sale.payments?.length
+                          ? sale.payments
+                            .filter((part) => Number(part.amount) > 0)
+                            .map((part) => `${paymentLabel(part.method)} ${Number(part.amount).toLocaleString(locale)} Kz`)
+                            .join(' + ')
+                          : undefined
+                      }
+                    >
+                      <div>{paymentLabel(sale.paymentMethod)}</div>
+                      {sale.paymentMethod === 'mixed' && sale.payments && sale.payments.length >= 2 && (
+                        <div className="text-[10px] leading-tight text-muted-foreground">
+                          {sale.payments
+                            .filter((part) => Number(part.amount) > 0)
+                            .map((part) => `${paymentLabel(part.method)} ${Number(part.amount).toLocaleString(locale)}`)
+                            .join(' + ')}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell className="py-1.5">
                       <Badge
                         variant="outline"
@@ -340,10 +400,13 @@ export function PosShiftInvoicesPanel({
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7"
-                        title={t.common.view}
-                        onClick={() => onViewSale(sale)}
+                        title={openingSaleId === sale.id ? t.posUi.shiftInvoices.loadingSale : t.common.view}
+                        disabled={openingSaleId != null || printingAll}
+                        onClick={() => void handleViewSale(sale)}
                       >
-                        <Eye className="w-3.5 h-3.5" />
+                        {openingSaleId === sale.id
+                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          : <Eye className="w-3.5 h-3.5" />}
                       </Button>
                     </TableCell>
                   </TableRow>

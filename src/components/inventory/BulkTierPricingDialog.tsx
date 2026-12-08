@@ -39,10 +39,18 @@ export function BulkTierPricingDialog({ open, onOpenChange, onApplied }: BulkTie
   };
 
   const parsePct = (raw: string): number | null => {
-    const trimmed = raw.trim();
+    const trimmed = raw.trim().replace(/%/g, '').replace(/\s/g, '');
     if (trimmed === '') return null;
-    const n = Number(trimmed);
-    return Number.isFinite(n) ? n : null;
+    let normalized = trimmed;
+    if (trimmed.includes(',')) {
+      if (!/^\d{1,3}(\.\d{3})*(,\d+)?$/.test(trimmed) && !/^\d+(,\d+)?$/.test(trimmed)) return Number.NaN;
+      normalized = trimmed.replace(/\./g, '').replace(',', '.');
+    } else if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+      return Number.NaN;
+    }
+    const n = Number(normalized);
+    if (!Number.isFinite(n) || n < 0 || n > 1000) return Number.NaN;
+    return n;
   };
 
   const handleApply = async () => {
@@ -52,6 +60,10 @@ export function BulkTierPricingDialog({ open, onOpenChange, onApplied }: BulkTie
       price3Pct: parsePct(price3Pct),
       price4Pct: parsePct(price4Pct),
     };
+    if ([payload.price2Pct, payload.price3Pct, payload.price4Pct].some((n) => n != null && Number.isNaN(n))) {
+      toast.error('Percentagem inválida. Use um valor entre 0 e 1000.');
+      return;
+    }
     if (payload.price2Pct == null && payload.price3Pct == null && payload.price4Pct == null) {
       toast.error(ui.noPct);
       return;

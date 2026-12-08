@@ -86,6 +86,26 @@ export const ESC_POS = {
   LINE_SPACING: (n: number) => ESC + '3' + String.fromCharCode(n),
 };
 
+function receiptPayName(method: string, style: 'text' | 'html'): string {
+  if (method === 'cash') return 'DINHEIRO';
+  if (method === 'card') return style === 'html' ? 'CARTÃO' : 'CARTAO';
+  if (method === 'transfer') return style === 'html' ? 'TRANSF.' : 'TRANSFERENCIA';
+  if (method === 'credit') return style === 'html' ? 'A PRAZO' : 'CREDITO';
+  if (method === 'mixed') return 'MISTO';
+  return String(method || '').toUpperCase();
+}
+
+/** Two or more tenders on a mixed sale. Older mixed rows have no breakdown. */
+function mixedReceiptParts(sale: Sale): { method: string; amount: number }[] | null {
+  if (sale.paymentMethod !== 'mixed' || !Array.isArray(sale.payments)) return null;
+  const parts = sale.payments.filter((part) => Number(part.amount) > 0);
+  return parts.length >= 2 ? parts : null;
+}
+
+function receiptMoney(value: number): string {
+  return `${Number(value || 0).toLocaleString('pt-AO')} Kz`;
+}
+
 // Generate receipt text for thermal printer
 export function generateReceiptText(
   sale: Sale,
@@ -196,13 +216,19 @@ export function generateReceiptText(
   
   // Payment info
   lines.push('');
-  const paymentMethodNames: Record<string, string> = {
-    cash: 'DINHEIRO',
-    card: 'CARTAO',
-    transfer: 'TRANSFERENCIA',
-  };
-  lines.push(leftRight('Pagamento:', paymentMethodNames[sale.paymentMethod] || sale.paymentMethod.toUpperCase()));
-  lines.push(leftRight('Recebido:', formatMoney(sale.amountPaid)));
+  const mixedParts = mixedReceiptParts(sale);
+  if (mixedParts) {
+    for (const part of mixedParts) {
+      lines.push(leftRight(`${receiptPayName(part.method, 'text')}:`, formatMoney(part.amount)));
+    }
+  } else {
+    const single = sale.paymentMethod === 'mixed'
+      ? 'MISTO'
+      : ({ cash: 'DINHEIRO', card: 'CARTAO', transfer: 'TRANSFERENCIA' } as Record<string, string>)[sale.paymentMethod]
+        || sale.paymentMethod.toUpperCase();
+    lines.push(leftRight('Pagamento:', single));
+    lines.push(leftRight('Recebido:', formatMoney(sale.amountPaid)));
+  }
   
   if (sale.change > 0) {
     lines.push(leftRight('Troco:', formatMoney(sale.change)));
@@ -340,13 +366,19 @@ export function generateESCPOSReceipt(
   
   // Payment
   addText('\n');
-  const paymentNames: Record<string, string> = {
-    cash: 'DINHEIRO',
-    card: 'CARTAO',
-    transfer: 'TRANSFERENCIA',
-  };
-  addText(formatLine('Pagamento:', paymentNames[sale.paymentMethod] || sale.paymentMethod));
-  addText(formatLine('Recebido:', sale.amountPaid.toLocaleString('pt-AO') + ' Kz'));
+  const mixedParts = mixedReceiptParts(sale);
+  if (mixedParts) {
+    for (const part of mixedParts) {
+      addText(formatLine(`${receiptPayName(part.method, 'text')}:`, receiptMoney(part.amount)));
+    }
+  } else {
+    const single = sale.paymentMethod === 'mixed'
+      ? 'MISTO'
+      : ({ cash: 'DINHEIRO', card: 'CARTAO', transfer: 'TRANSFERENCIA' } as Record<string, string>)[sale.paymentMethod]
+        || sale.paymentMethod;
+    addText(formatLine('Pagamento:', single));
+    addText(formatLine('Recebido:', receiptMoney(sale.amountPaid)));
+  }
   
   if (sale.change > 0) {
     addCommand(ESC_POS.BOLD_ON);
@@ -413,6 +445,7 @@ function buildReceiptCopyBody(
   qrCodeDataURL: string,
   copyLabel?: string,
 ): string {
+  const mixedParts = mixedReceiptParts(sale);
   return `
   <div class="receipt-copy">
   ${copyLabel ? `<div class="center bold large" style="margin-bottom:6px;">*** ${copyLabel.toUpperCase()} ***</div>` : ''}
@@ -465,14 +498,21 @@ function buildReceiptCopyBody(
   
   <div class="double-divider"></div>
   
+  ${mixedParts
+    ? mixedParts.map((part) => `
+  <div class="row">
+    <span>${receiptPayName(part.method, 'html')}:</span>
+    <span>${receiptMoney(part.amount)}</span>
+  </div>`).join('')
+    : `
   <div class="row">
     <span>Pagamento:</span>
-    <span>${sale.paymentMethod === 'cash' ? 'DINHEIRO' : sale.paymentMethod === 'card' ? 'CARTÃO' : 'TRANSF.'}</span>
+    <span>${sale.paymentMethod === 'cash' ? 'DINHEIRO' : sale.paymentMethod === 'card' ? 'CARTÃO' : sale.paymentMethod === 'mixed' ? 'MISTO' : 'TRANSF.'}</span>
   </div>
   <div class="row">
     <span>Recebido:</span>
     <span>${sale.amountPaid.toLocaleString('pt-AO')} Kz</span>
-  </div>
+  </div>`}
   ${sale.change > 0 ? `
   <div class="row bold">
     <span>Troco:</span>

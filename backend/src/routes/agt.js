@@ -185,14 +185,24 @@ module.exports = function(broadcastTable) {
    */
   router.post('/sign', requireAuth, requirePermission('agt_send', 'admin_settings'), async (req, res) => {
     try {
-      const { invoiceId } = req.body;
+      const { invoiceId, force } = req.body || {};
       if (!invoiceId) {
         return res.status(400).json({ error: 'invoiceId is required' });
       }
+      const forceResign = force === true || force === 1 || force === '1' || force === 'true';
+      if (forceResign && String(req.user?.role || '').toLowerCase() !== 'admin') {
+        return res.status(403).json({ error: 'Only an administrator can force a new signature' });
+      }
       const { signFiscalEntity } = require('../agt/fiscalSigning');
-      const result = await signFiscalEntity('sale', invoiceId);
+      const result = await signFiscalEntity('sale', invoiceId, { force: forceResign });
       if (!result) {
         return res.status(404).json({ error: 'Sale not found' });
+      }
+      if (result.alreadySigned) {
+        return res.status(409).json({
+          error: 'Document already signed',
+          shortHash: result.shortHash,
+        });
       }
       res.json({
         success: true,

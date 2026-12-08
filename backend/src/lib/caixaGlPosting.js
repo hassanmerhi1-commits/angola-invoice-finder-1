@@ -46,24 +46,91 @@ async function resolveTransferBankGl(bankAccountId, branchId) {
   });
 }
 
+function rejectGl(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+function flagTrue(value) {
+  return value === true || value === 1 || value === '1' || value === 't' || value === 'true';
+}
+
+function flagFalse(value) {
+  return value === false || value === 0 || value === '0' || value === 'f' || value === 'false';
+}
+
+/**
+ * Counter accounts the till actually posts. Anything else is refused.
+ * expense: 722 / 752 / 758 and other class-7 expense leaves the expense form can pick.
+ * transfer: pooled bank 431 or a 431xxxx leaf.
+ * manual: sangria / reforço clearing 452.
+ * caixa_close: drawer short 758 / over 638.
+ */
+async function assertCounterAccountAllowed(client, referenceType, code) {
+  const ref = String(referenceType || '').trim().toLowerCase();
+  const account = String(code || '').trim();
+  if (ref === 'manual') {
+    if (account === '452') return;
+    throw rejectGl(400, 'counter account not allowed for manual');
+  }
+  if (ref === 'caixa_close') {
+    if (account === '638' || account === '758') return;
+    throw rejectGl(400, 'counter account not allowed for caixa_close');
+  }
+  if (ref === 'transfer') {
+    // Till posts 431. Bank leaves created under that parent are 431xxxx / other 43x.
+    if (account === '431' || /^43\d+$/.test(account)) return;
+    throw rejectGl(400, 'counter account not allowed for transfer');
+  }
+  if (ref === 'expense') {
+    if (account === '722' || account === '752' || account === '758') return;
+    let row = null;
+    let chartReadable = true;
+    try {
+      const found = await client.query(
+        `SELECT code, account_type, is_header, is_active
+         FROM chart_of_accounts WHERE code = $1 LIMIT 1`,
+        [account],
+      );
+      row = found.rows[0] || null;
+    } catch (_) {
+      chartReadable = false;
+    }
+    if (!chartReadable) {
+      throw rejectGl(400, 'counter account not allowed for expense');
+    }
+    const type = String(row?.account_type || '').toLowerCase();
+    const expenseLeaf = !!row
+      && !flagTrue(row.is_header)
+      && !flagFalse(row.is_active)
+      && (type === 'expense' || /^7\d{2,}$/.test(account));
+    if (expenseLeaf) return;
+    throw rejectGl(400, 'counter account not allowed for expense');
+  }
+  throw rejectGl(400, 'referenceType not allowed');
+}
+
 /**
  * @param {object} params
+ * @param {import('pg').PoolClient|null} [dbClient] join the caller's transaction
  * @returns {Promise<{ journalEntryId: string, entryNumber: string, alreadyPosted?: boolean }>}
  */
-async function postCaixaGlMovement(params) {
+async function postCaixaGlMovement(params, dbClient = null) {
+  const source = params || {};
   const {
     branchId,
     amount,
     direction,
     counterAccountCode,
     description,
-    referenceType,
-    referenceId,
+    referenceType: referenceTypeIn,
+    referenceId: referenceIdIn,
     createdBy,
     createdByName,
     entryDate,
     caixaId,
-  } = params || {};
+  } = source;
 
   const amt = Number(amount);
   if (!branchId) throw new Error('branchId required');
@@ -73,27 +140,38 @@ async function postCaixaGlMovement(params) {
   }
   if (!counterAccountCode) throw new Error('counterAccountCode required');
 
-  const refType = String(referenceType || 'adjustment');
-  const refId = referenceId != null ? String(referenceId) : null;
+  const refType = String(referenceTypeIn || source.reference_type || '').trim();
+  if (!refType) throw rejectGl(400, 'referenceType required');
+  const refIdRaw = referenceIdIn != null ? referenceIdIn : source.reference_id;
+  const refId = refIdRaw != null ? String(refIdRaw).trim() : '';
+  if (!refId) throw rejectGl(400, 'referenceId required');
 
-  const client = await db.pool.connect();
+  const own = !dbClient;
+  const client = dbClient || await db.pool.connect();
   try {
-    await client.query('BEGIN');
+    if (own) await client.query('BEGIN');
 
-    if (refId) {
-      const existing = await client.query(
-        `SELECT id, entry_number FROM journal_entries
-         WHERE reference_type = $1 AND reference_id = $2 LIMIT 1`,
-        [refType, refId],
+    if (db.engine === 'postgres') {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        [`caixa-gl:${refType}:${refId}`],
       );
-      if (existing.rows.length > 0) {
-        await client.query('COMMIT');
-        return {
-          alreadyPosted: true,
-          journalEntryId: existing.rows[0].id,
-          entryNumber: existing.rows[0].entry_number,
-        };
-      }
+    }
+
+    await assertCounterAccountAllowed(client, refType, counterAccountCode);
+
+    const existing = await client.query(
+      `SELECT id, entry_number FROM journal_entries
+       WHERE reference_type = $1 AND reference_id = $2 LIMIT 1`,
+      [refType, refId],
+    );
+    if (existing.rows.length > 0) {
+      if (own) await client.query('COMMIT');
+      return {
+        alreadyPosted: true,
+        journalEntryId: existing.rows[0].id,
+        entryNumber: existing.rows[0].entry_number,
+      };
     }
 
     const caixaCode = await requireBranchCaixaGlAccountCode(client, { branchId, caixaId });
@@ -119,13 +197,15 @@ async function postCaixaGlMovement(params) {
       lines,
     });
 
-    await client.query('COMMIT');
+    if (own) await client.query('COMMIT');
     return { journalEntryId: entry.id, entryNumber: entry.entry_number };
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+    if (own) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+    }
     throw error;
   } finally {
-    client.release();
+    if (own) client.release();
   }
 }
 

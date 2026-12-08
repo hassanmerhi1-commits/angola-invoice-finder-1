@@ -1,6 +1,12 @@
 import { resolveProductCategoryName, inventoryFoodCategoryLabel, type InventoryUiLanguage } from '@/lib/inventoryFoodCategories';
-import { digitProductCodeForMatch } from '@/components/inventory/productLineSearch';
 import type { Category, Product } from '@/types/erp';
+
+/** Leading zeros dropped. Null unless the whole code is digits — letter prefixes stay distinct (CX-100123 ≠ UN-100123). */
+function allDigitKey(value: string | null | undefined): string | null {
+  const trimmed = String(value || '').trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  return trimmed.replace(/^0+/, '') || '0';
+}
 
 function posCodeMatches(product: Product, rawTerm: string): boolean {
   const q = rawTerm.trim();
@@ -9,14 +15,14 @@ function posCodeMatches(product: Product, rawTerm: string): boolean {
   if (product.name.toLowerCase().includes(lower)) return true;
   if (product.sku.toLowerCase().includes(lower)) return true;
   if (product.barcode && product.barcode.toLowerCase().includes(lower)) return true;
-  const qDigits = digitProductCodeForMatch(q);
-  if (qDigits.length < 6) return false;
-  const skuDigits = digitProductCodeForMatch(product.sku);
-  const barcodeDigits = digitProductCodeForMatch(product.barcode);
+  const qDigits = allDigitKey(q);
+  if (!qDigits || qDigits.length < 6) return false;
+  const skuDigits = allDigitKey(product.sku);
+  const barcodeDigits = allDigitKey(product.barcode);
   return skuDigits === qDigits
     || barcodeDigits === qDigits
-    || skuDigits.includes(qDigits)
-    || barcodeDigits.includes(qDigits);
+    || (!!skuDigits && skuDigits.includes(qDigits))
+    || (!!barcodeDigits && barcodeDigits.includes(qDigits));
 }
 
 /** Short queries can match thousands of rows; the list is not virtualized. */
@@ -33,18 +39,18 @@ export function filterPosProductsBySearch(products: Product[], term: string): Pr
   return available
     .filter((p) => posCodeMatches(p, q))
     .sort((a, b) => {
-      const qDigits = digitProductCodeForMatch(q);
+      const qDigits = allDigitKey(q);
       const aSku = a.sku.toLowerCase() === lower
-        || a.barcode === q
-        || (qDigits.length >= 6 && (
-          digitProductCodeForMatch(a.sku) === qDigits
-          || digitProductCodeForMatch(a.barcode) === qDigits
+        || String(a.barcode || '').trim().toLowerCase() === lower
+        || (qDigits != null && (
+          allDigitKey(a.sku) === qDigits
+          || allDigitKey(a.barcode) === qDigits
         ));
       const bSku = b.sku.toLowerCase() === lower
-        || b.barcode === q
-        || (qDigits.length >= 6 && (
-          digitProductCodeForMatch(b.sku) === qDigits
-          || digitProductCodeForMatch(b.barcode) === qDigits
+        || String(b.barcode || '').trim().toLowerCase() === lower
+        || (qDigits != null && (
+          allDigitKey(b.sku) === qDigits
+          || allDigitKey(b.barcode) === qDigits
         ));
       if (aSku && !bSku) return -1;
       if (!aSku && bSku) return 1;
@@ -79,18 +85,24 @@ export function getPosNavigableSearchResults(
     .slice(0, POS_SEARCH_MAX_RESULTS);
 }
 
-function productCodeEquals(product: Product, term: string): boolean {
-  const q = term.trim();
-  if (!q) return false;
-  const lower = q.toLowerCase();
-  const barcode = String(product.barcode || '').trim();
-  const sku = String(product.sku || '').trim();
-  if (barcode && (barcode === q || barcode.toLowerCase() === lower)) return true;
-  if (sku && sku.toLowerCase() === lower) return true;
-  const qDigits = digitProductCodeForMatch(q);
-  if (qDigits.length < 6) return false;
-  return digitProductCodeForMatch(sku) === qDigits
-    || digitProductCodeForMatch(barcode) === qDigits;
+function distinctProducts(products: Product[]): Product[] {
+  const seen = new Set<string>();
+  const out: Product[] = [];
+  for (const product of products) {
+    const id = String(product.id || '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(product);
+  }
+  return out;
+}
+
+/** Rows sharing one SKU are the same article (catalog + branch copies), not an ambiguity. */
+function soleProduct(products: Product[]): Product | null {
+  const distinct = distinctProducts(products);
+  const skus = new Set(distinct.map((p) => String(p.sku || '').trim().toLowerCase()));
+  if (distinct.length === 0 || skus.size !== 1) return null;
+  return distinct[0];
 }
 
 /** Find a single product by barcode, SKU, or unique name match (POS quick-add). */
@@ -101,17 +113,32 @@ export function findPosProductByCode(products: Product[], term: string): Product
   const lower = q.toLowerCase();
   const available = products.filter((p) => p.isActive && (Number(p.stock) || 0) > 0);
 
-  const exactAny = products.find((p) => productCodeEquals(p, q));
-  if (exactAny && exactAny.isActive && (Number(exactAny.stock) || 0) > 0) return exactAny;
+  const skuHits = available.filter((p) => String(p.sku || '').trim().toLowerCase() === lower);
+  if (skuHits.length > 0) return skuHits[0];
 
-  const exact = available.find((p) => productCodeEquals(p, q));
-  if (exact) return exact;
+  const barcodeHits = available.filter((p) => {
+    const barcode = String(p.barcode || '').trim();
+    return barcode !== '' && barcode.toLowerCase() === lower;
+  });
+  if (barcodeHits.length > 0) return soleProduct(barcodeHits);
 
-  const nameExact = available.find((p) => p.name.toLowerCase() === lower);
-  if (nameExact) return nameExact;
+  // Fallback: leading zeros only, and only when both the typed code and the
+  // SKU/barcode are entirely digits. More than one product is ambiguous.
+  const qDigits = allDigitKey(q);
+  if (qDigits) {
+    const digitHits = available.filter((p) => {
+      const skuKey = allDigitKey(p.sku);
+      const barcodeKey = allDigitKey(p.barcode);
+      return skuKey === qDigits || barcodeKey === qDigits;
+    });
+    if (digitHits.length > 0) return soleProduct(digitHits);
+  }
+
+  const nameHits = available.filter((p) => p.name.toLowerCase() === lower);
+  if (nameHits.length > 0) return soleProduct(nameHits);
 
   const partial = available.filter((p) => posCodeMatches(p, q));
-  if (partial.length === 1) return partial[0];
+  if (partial.length > 0) return soleProduct(partial);
   return null;
 }
 

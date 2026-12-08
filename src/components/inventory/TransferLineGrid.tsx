@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/table';
 import { useTranslation } from '@/i18n';
 import { cn } from '@/lib/utils';
+import { roundStockQuantity } from '@/lib/excel';
 import {
   DEFAULT_LINE_ROWS,
   PRODUCT_LINE_SUGGESTION_LIMIT,
@@ -121,7 +122,7 @@ export function TransferLineGrid({
         if (!line.productId) return line;
         const product = productsById.get(line.productId);
         const available = stockOf(product);
-        const capped = available > 0 ? Math.min(Math.max(1, line.quantity), available) : 0;
+        const capped = available > 0 ? roundStockQuantity(Math.min(line.quantity, available)) : 0;
         if (capped === line.quantity) return line;
         changed = true;
         return { ...line, quantity: capped };
@@ -137,8 +138,8 @@ export function TransferLineGrid({
       const product = productsById.get(line.productId);
       if (!product) continue;
       const availableStock = stockOf(product);
-      const quantity = Math.min(Math.max(1, line.quantity), Math.max(1, availableStock));
-      if (availableStock < 1) continue;
+      const quantity = roundStockQuantity(Math.min(line.quantity, availableStock));
+      if (!(quantity > 0) || !(availableStock > 0)) continue;
       items.push({
         productId: product.id,
         productName: product.name,
@@ -251,7 +252,10 @@ export function TransferLineGrid({
                 ...line,
                 productId: product.id,
                 search: '',
-                quantity: Math.min(Math.max(1, line.quantity), Math.max(1, stockOf(product))),
+                quantity: roundStockQuantity(Math.min(
+                  line.quantity > 0 ? line.quantity : 1,
+                  stockOf(product) > 0 ? stockOf(product) : 1,
+                )),
               }
             : line,
         );
@@ -303,8 +307,11 @@ export function TransferLineGrid({
         if (line.rowId !== rowId) return line;
         const product = line.productId ? productsById.get(line.productId) : undefined;
         const available = stockOf(product);
-        const max = available > 0 ? available : 1;
-        return { ...line, quantity: Math.min(Math.max(1, quantity), max) };
+        const qty = roundStockQuantity(quantity);
+        if (!(qty > 0)) return { ...line, quantity: 0 };
+        if (!line.productId) return { ...line, quantity: qty };
+        const max = available > 0 ? available : qty;
+        return { ...line, quantity: roundStockQuantity(Math.min(qty, max)) };
       }),
     );
   };
@@ -499,9 +506,8 @@ export function TransferLineGrid({
                       ref={(el) => {
                         qtyRefs.current[line.rowId] = el;
                       }}
-                      integer
-                      min={1}
-                      max={available > 0 ? available : 1}
+                      min={0}
+                      max={available > 0 ? available : undefined}
                       value={line.quantity}
                       onValueChange={(qty) => updateLineQuantity(line.rowId, qty)}
                       onKeyDown={(e) => handleQtyKeyDown(e, rowIndex)}
