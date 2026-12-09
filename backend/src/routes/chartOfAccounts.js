@@ -12,9 +12,6 @@ const { fetchAccountLedger } = require('../lib/coaLedgerQuery');
 const {
   journalFilteredSumSql,
   journalThroughEndJoinSql,
-  journalBeforeStartJoinSql,
-  movementSumExprs,
-  natureClosingSql,
 } = require('../lib/journalPeriodSums');
 const {
   syncLinkedEntityNameFromCoa,
@@ -159,6 +156,15 @@ async function syncCaixaRegisterFromAccount(account) {
   await upsertOperationalCaixaFromAccount(db, account, branchName);
 }
 
+let leafGapCloseFlight = null;
+function scheduleLeafGapClose(database) {
+  if (leafGapCloseFlight) return;
+  leafGapCloseFlight = Promise.resolve()
+    .then(() => ensureLeafCodeGapsClosed(database))
+    .catch((err) => console.warn('[CHART OF ACCOUNTS] leaf gap close:', err.message))
+    .finally(() => { leafGapCloseFlight = null; });
+}
+
 module.exports = function(broadcastTable) {
   const router = express.Router();
   router.use(attachUserBranchScope);
@@ -282,7 +288,9 @@ module.exports = function(broadcastTable) {
         : row
     )));
     try {
-      await ensureLeafCodeGapsClosed(db);
+      // Startup already closes number gaps. Doing it again here held the chart
+      // list (and every screen that loads it) until a full rewrite finished.
+      scheduleLeafGapClose(db);
       const balanceExpr = wantLive
         ? `${debitSignedOpeningSql('coa')} + COALESCE(j.net, 0)`
         : `COALESCE(coa.current_balance, ${debitSignedOpeningSql('coa')})`;
@@ -364,13 +372,19 @@ module.exports = function(broadcastTable) {
     }
   });
 
-  async function accountBalancesAsOf(asOf, branchId) {
-    let dateFilter = '';
-    const params = [];
-    if (asOf) {
-      dateFilter = 'AND je.entry_date <= $1';
-      params.push(asOf);
-    }
+  /** One journal scan for every as-of date. Closing is opening plus nature-signed movement. */
+  function closingFromMovement(row, debit, credit) {
+    const opening = Number(row.opening_balance) || 0;
+    const net = String(row.account_nature || '').toLowerCase() === 'debit'
+      ? debit - credit
+      : credit - debit;
+    return opening + net;
+  }
+
+  async function accountMovementsThrough(dates, branchId) {
+    const unique = [...new Set(dates.filter(Boolean))].sort();
+    if (!unique.length) return { dates: unique, rows: [] };
+    const params = [...unique];
     let branchFilter = '';
     if (branchId) {
       const branchClause = await buildJournalBranchFilter(db, branchId, params.length + 1);
@@ -379,31 +393,31 @@ module.exports = function(broadcastTable) {
         params.push(...branchClause.params);
       }
     }
-    const sums = journalFilteredSumSql();
+    const sumCols = unique.map((_, i) => `
+      SUM(CASE WHEN je.entry_date <= $${i + 1} THEN COALESCE(jel.debit_amount, 0) ELSE 0 END) AS d${i},
+      SUM(CASE WHEN je.entry_date <= $${i + 1} THEN COALESCE(jel.credit_amount, 0) ELSE 0 END) AS c${i}`).join(',');
+    const picked = unique.map((_, i) => `COALESCE(m.d${i}, 0) AS d${i}, COALESCE(m.c${i}, 0) AS c${i}`).join(',');
+    const cap = unique.length ? `AND je.entry_date <= $${unique.length}` : '';
     const result = await db.query(
       `
-        SELECT 
-          coa.id,
-          coa.code,
-          coa.name,
-          coa.account_type,
-          coa.account_nature,
-          coa.level,
-          coa.is_header,
-          coa.opening_balance,
-          ${sums.totalDebits},
-          ${sums.totalCredits},
-          ${sums.closingBalance}
+        SELECT
+          coa.id, coa.code, coa.name, coa.account_type, coa.account_nature,
+          coa.level, coa.is_header, coa.opening_balance,
+          ${picked}
         FROM chart_of_accounts coa
-        LEFT JOIN journal_entry_lines jel ON jel.account_id = coa.id
-        LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = true ${dateFilter} ${branchFilter}
+        LEFT JOIN (
+          SELECT jel.account_id, ${sumCols}
+          FROM journal_entry_lines jel
+          INNER JOIN journal_entries je
+            ON je.id = jel.journal_entry_id AND je.is_posted = true ${cap} ${branchFilter}
+          GROUP BY jel.account_id
+        ) m ON m.account_id = coa.id
         WHERE coa.is_active = true
-        GROUP BY coa.id
         ORDER BY coa.code
       `,
       params,
     );
-    return result.rows;
+    return { dates: unique, rows: result.rows };
   }
 
   // Report routes must be registered before /:id
@@ -425,18 +439,20 @@ module.exports = function(broadcastTable) {
         const year = Number(String(date || '').slice(0, 4));
         return Number.isFinite(year) && year > 1900 ? `${year - 1}-12-31` : null;
       };
-      const closingById = async (date) => {
-        if (!date) return new Map();
-        const balances = await accountBalancesAsOf(date, branchId);
-        return new Map(balances.map((row) => [row.id, Number(row.closing_balance) || 0]));
+      const yearOpen = priorYearEnd(asOf);
+      const previousYearOpen = previousAsOf ? priorYearEnd(previousAsOf) : null;
+      const { dates, rows: movements } = await accountMovementsThrough(
+        [asOf, previousAsOf, yearOpen, previousYearOpen],
+        branchId,
+      );
+      const at = (row, date) => {
+        if (!date) return 0;
+        const index = dates.indexOf(date);
+        if (index < 0) return 0;
+        return closingFromMovement(row, Number(row[`d${index}`]) || 0, Number(row[`c${index}`]) || 0);
       };
 
-      const currentRows = await accountBalancesAsOf(asOf, branchId);
-      const previousById = previousAsOf ? await closingById(previousAsOf) : new Map();
-      const yearOpenById = await closingById(priorYearEnd(asOf));
-      const previousYearOpenById = previousAsOf ? await closingById(priorYearEnd(previousAsOf)) : new Map();
-
-      const rows = currentRows.map((row) => ({
+      const rows = movements.map((row) => ({
         id: row.id,
         code: row.code,
         name: row.name,
@@ -444,10 +460,10 @@ module.exports = function(broadcastTable) {
         account_nature: row.account_nature,
         level: row.level,
         is_header: !!row.is_header,
-        current_balance: Number(row.closing_balance) || 0,
-        previous_balance: previousById.get(row.id) ?? 0,
-        year_open_balance: yearOpenById.get(row.id) ?? 0,
-        previous_year_open_balance: previousYearOpenById.get(row.id) ?? 0,
+        current_balance: at(row, asOf),
+        previous_balance: at(row, previousAsOf),
+        year_open_balance: at(row, yearOpen),
+        previous_year_open_balance: at(row, previousYearOpen),
       }));
 
       res.json({
@@ -467,67 +483,44 @@ module.exports = function(broadcastTable) {
       const scopedBranchId = resolveListBranchId(req, branchId);
       if (scopedBranchId === undefined) return res.json([]);
 
-      let dateFilter = '';
-      const params = [];
-      let paramIndex = 1;
-      let closeJoin = '';
       const hasPeriod = Boolean(start_date && end_date);
-
+      const params = [];
+      let movementSql;
       if (hasPeriod) {
-        dateFilter = `AND je.entry_date BETWEEN $${paramIndex++} AND $${paramIndex++}`;
         params.push(start_date, end_date);
+        movementSql = `
+          SUM(CASE WHEN je.entry_date BETWEEN $1 AND $2 THEN COALESCE(jel.debit_amount, 0) ELSE 0 END) AS period_debit,
+          SUM(CASE WHEN je.entry_date BETWEEN $1 AND $2 THEN COALESCE(jel.credit_amount, 0) ELSE 0 END) AS period_credit,
+          SUM(CASE WHEN je.entry_date < $1 THEN COALESCE(jel.debit_amount, 0) ELSE 0 END) AS before_debit,
+          SUM(CASE WHEN je.entry_date < $1 THEN COALESCE(jel.credit_amount, 0) ELSE 0 END) AS before_credit,
+          SUM(CASE WHEN je.entry_date <= $2 THEN COALESCE(jel.debit_amount, 0) ELSE 0 END) AS close_debit,
+          SUM(CASE WHEN je.entry_date <= $2 THEN COALESCE(jel.credit_amount, 0) ELSE 0 END) AS close_credit`;
+      } else {
+        movementSql = `
+          SUM(COALESCE(jel.debit_amount, 0)) AS period_debit,
+          SUM(COALESCE(jel.credit_amount, 0)) AS period_credit,
+          0 AS before_debit,
+          0 AS before_credit,
+          SUM(COALESCE(jel.debit_amount, 0)) AS close_debit,
+          SUM(COALESCE(jel.credit_amount, 0)) AS close_credit`;
       }
-
+      let postedLimit = hasPeriod ? 'AND je.entry_date <= $2' : '';
       let branchFilter = '';
-      let closeBranchFilter = '';
       if (scopedBranchId) {
-        const branchClause = await buildJournalBranchFilter(db, scopedBranchId, paramIndex);
+        const branchClause = await buildJournalBranchFilter(db, scopedBranchId, params.length + 1);
         if (branchClause.sql) {
           branchFilter = branchClause.sql;
           params.push(...branchClause.params);
-          paramIndex += branchClause.params.length;
         }
       }
-
-      let sums = journalFilteredSumSql();
-      let openJoin = '';
-      let openingSelect = 'coa.opening_balance';
-      if (hasPeriod) {
-        const startParam = '$1';
-        const endParam = '$2';
-        if (scopedBranchId) {
-          const closeBranch = await buildJournalBranchFilter(db, scopedBranchId, paramIndex);
-          if (closeBranch.sql) {
-            closeBranchFilter = closeBranch.sql.replace(/\bje\./g, 'je_close.');
-            params.push(...closeBranch.params);
-            paramIndex += closeBranch.params.length;
-          }
-          const openBranch = await buildJournalBranchFilter(db, scopedBranchId, paramIndex);
-          if (openBranch.sql) {
-            openJoin = journalBeforeStartJoinSql({
-              alias: 'je_open',
-              startDateParam: startParam,
-              extraAnd: openBranch.sql.replace(/\bje\./g, 'je_open.'),
-            });
-            params.push(...openBranch.params);
-          } else {
-            openJoin = journalBeforeStartJoinSql({ alias: 'je_open', startDateParam: startParam });
-          }
-        } else {
-          openJoin = journalBeforeStartJoinSql({ alias: 'je_open', startDateParam: startParam });
-        }
-        closeJoin = journalThroughEndJoinSql({
-          alias: 'je_close',
-          endDateParam: endParam,
-          extraAnd: closeBranchFilter,
-        });
-        sums = journalFilteredSumSql({ periodAlias: 'je', closeAlias: 'je_close' });
-        const open = movementSumExprs('je_open');
-        openingSelect = `${natureClosingSql(open.debits, open.credits)} AS opening_balance`;
-      }
+      const signed = (debit, credit) =>
+        `COALESCE(coa.opening_balance, 0) + CASE WHEN coa.account_nature = 'debit' THEN ${debit} - ${credit} ELSE ${credit} - ${debit} END`;
+      const openingSelect = hasPeriod
+        ? `${signed('COALESCE(m.before_debit, 0)', 'COALESCE(m.before_credit, 0)')} AS opening_balance`
+        : 'coa.opening_balance';
 
       const result = await db.query(`
-        SELECT 
+        SELECT
           coa.id,
           coa.code,
           coa.name,
@@ -536,16 +529,18 @@ module.exports = function(broadcastTable) {
           coa.level,
           coa.is_header,
           ${openingSelect},
-          ${sums.totalDebits},
-          ${sums.totalCredits},
-          ${sums.closingBalance}
+          COALESCE(m.period_debit, 0) AS total_debits,
+          COALESCE(m.period_credit, 0) AS total_credits,
+          ${signed('COALESCE(m.close_debit, 0)', 'COALESCE(m.close_credit, 0)')} AS closing_balance
         FROM chart_of_accounts coa
-        LEFT JOIN journal_entry_lines jel ON jel.account_id = coa.id
-        LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = true ${dateFilter} ${branchFilter}
-        ${openJoin}
-        ${closeJoin}
+        LEFT JOIN (
+          SELECT jel.account_id, ${movementSql}
+          FROM journal_entry_lines jel
+          INNER JOIN journal_entries je
+            ON je.id = jel.journal_entry_id AND je.is_posted = true ${postedLimit} ${branchFilter}
+          GROUP BY jel.account_id
+        ) m ON m.account_id = coa.id
         WHERE coa.is_active = true
-        GROUP BY coa.id
         ORDER BY coa.code
       `, params);
 

@@ -41,24 +41,23 @@ function sumByPrefix(rows, prefixes) {
   }, 0);
 }
 
-test('class 2 existências stays off the P&L (balance-sheet stock; CMV is 71)', () => {
-  assert.doesNotMatch(incomeStatementSrc, /existencias = sumByPrefix\(rows, \['2'\]\)/);
-  assert.doesNotMatch(incomeStatementSrc, /code: '2', description: labels\.inventories/);
-  assert.match(incomeStatementSrc, /Class 2 is the balance-sheet stock account/);
-  assert.match(incomeStatementSrc, /PGC_EXPENSE_PREFIXES = \['71', '72', '73', '75', '76', '77', '78', '79', '87'\]/);
+test('class 2 compras e existências is its own P&L cost and is not counted again', () => {
+  assert.match(incomeStatementSrc, /existencias = sumByPrefix\(rows, \['2'\]\)/);
+  assert.match(incomeStatementSrc, /code: '2', description: labels\.inventories/);
+  assert.match(incomeStatementSrc, /sumByTypeExcludingPrefixes\(rows, 'expense', \[\.\.\.PGC_EXPENSE_PREFIXES, '2'\]\)/);
   const rows = [
     { code: '212', account_type: 'asset', account_nature: 'debit', is_header: false, total_debits: 800, total_credits: 0 },
+    { code: '211', account_type: 'expense', account_nature: 'debit', is_header: false, total_debits: 200, total_credits: 0 },
     { code: '711', account_type: 'expense', account_nature: 'debit', is_header: false, total_debits: 4000, total_credits: 0 },
   ];
-  // Purchases into class 2 must not inflate opex; only CMV (71) counts.
-  const pgcExpense = ['71', '72', '73', '75', '76', '77', '78', '79', '87'];
+  const excluded = ['71', '72', '73', '75', '76', '77', '78', '79', '87', '2'];
   const otherRelocated = rows.reduce((sum, row) => {
-    if (row.is_header || row.account_type !== 'expense') return sum;
-    if (pgcExpense.some((p) => row.code === p || row.code.startsWith(p))) return sum;
+    if (row.account_type !== 'expense') return sum;
+    if (excluded.some((p) => row.code === p || row.code.startsWith(p))) return sum;
     return sum + periodMovement(row);
   }, 0);
-  assert.equal(sumByPrefix(rows, ['2']), 800, 'class 2 still has a BS balance');
-  assert.equal(otherRelocated, 0);
+  assert.equal(sumByPrefix(rows, ['2']), 1000, '21 and 212 purchases sit on the compras line');
+  assert.equal(otherRelocated, 0, 'class 2 is not also added as other operating expense');
   assert.equal(sumByPrefix(rows, ['71']), 4000);
 });
 

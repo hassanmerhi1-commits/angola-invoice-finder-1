@@ -848,6 +848,10 @@ function planLeafCodeCompaction(rows) {
     if (!/^\d{8}$/.test(code)) continue;
     const header = longestHeaderPrefix(code, headerCodes);
     if (!header) continue;
+    // 61300000 is the system's general account under 613. Packing it to 61300001
+    // rewrites the number on every restart and makes the next chart load scan
+    // invoices, sales and journals to follow the move.
+    if (/^0+$/.test(code.slice(header.length))) continue;
     if (!byHeader.has(header)) byHeader.set(header, []);
     byHeader.get(header).push(row);
   }

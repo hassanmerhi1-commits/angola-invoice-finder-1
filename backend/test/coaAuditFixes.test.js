@@ -426,6 +426,37 @@ describe('coa audit fixes', { concurrency: 1 }, () => {
     });
   });
 
+  describe('statement queries', () => {
+    it('trial balance and balance sheet stay in balance from one journal scan', async () => {
+      const code = '61310077';
+      await insertLeaf(code);
+      await harness.withClient((client) => accounting.createJournalEntry(client, {
+        description: 'Março',
+        referenceType: 'adjustment',
+        branchId: 'branch-main',
+        entryDate: '2026-03-15',
+        lines: [
+          { accountCode: '451', debit: 40, credit: 0 },
+          { accountCode: code, debit: 0, credit: 40 },
+        ],
+      }));
+      const tb = await api('GET', '/reports/trial-balance?start_date=2026-03-01&end_date=2026-03-31');
+      assert.equal(tb.status, 200, JSON.stringify(tb.body));
+      const sales = tb.body.find((row) => row.code === code);
+      assert.equal(Number(sales.total_credits), 40);
+      assert.equal(Number(sales.total_debits), 0);
+      const debit = tb.body.reduce((sum, row) => sum + Number(row.total_debits || 0), 0);
+      const credit = tb.body.reduce((sum, row) => sum + Number(row.total_credits || 0), 0);
+      assert.equal(Math.round(debit * 100), Math.round(credit * 100));
+
+      const bs = await api('GET', '/reports/balance-sheet?as_of=2026-03-31&previous_as_of=2025-12-31');
+      assert.equal(bs.status, 200, JSON.stringify(bs.body));
+      const row = bs.body.rows.find((item) => item.code === code);
+      assert.equal(row.year_open_balance, 0);
+      assert.ok(Number(row.current_balance) !== 0);
+    });
+  });
+
   describe('report math (COA-1, COA-11, COA-14)', () => {
     it('chart group totals count each balance once', () => {
       const { buildRolledBalanceById } = loadTsModule('src/lib/coaTreeBalances.ts');
