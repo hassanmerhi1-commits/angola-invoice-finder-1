@@ -241,9 +241,14 @@ async function queryCustomerNotes(db, table, saleIds, errors) {
 async function querySupplierPurchases(db, entityId, name, errors) {
   const params = [entityId];
   let nameClause = '';
+  // Names are not unique. Match the supplier id. The typed name is only a
+  // fallback for an invoice that was saved with no supplier id.
   if (usablePartyName(name)) {
     params.push(String(name).trim().toLowerCase());
-    nameClause = ` OR LOWER(TRIM(supplier_name)) = $${params.length}`;
+    nameClause = ` OR (
+      NULLIF(TRIM(CAST(supplier_id AS TEXT)), '') IS NULL
+      AND LOWER(TRIM(supplier_name)) = $${params.length}
+    )`;
   }
   return runQuery(
     db,

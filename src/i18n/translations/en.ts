@@ -3613,6 +3613,8 @@ export const en = {
     newReceiptTitle: "New Receipt (Incoming)",
     newPaymentTitle: "New Payment (Supplier)",
     openDocsToOffset: "Open documents (select to offset)",
+    noDocsSelectedConfirm:
+      "No document is selected. The amount will be kept as an advance and may later be applied to the oldest open documents. Continue?",
     totalSelected: "Total selected:",
     paymentMethod: "Payment method",
     paymentSource: "Pay from",
@@ -5824,11 +5826,11 @@ export const en = {
     createSupplier: "Create supplier",
     contactPersonPlaceholder: "e.g. John Smith",
     notesPlaceholder: "Additional notes...",
-    deleteConfirm: "Delete this supplier? Their purchases stay in history.",
-    deleteDialogTitle: "Delete supplier",
+    deleteConfirm: "Deactivate this supplier? Their purchases stay in history.",
+    deleteDialogTitle: "Deactivate supplier",
     deleteDialogDescription:
-      '"{name}" will be removed from the suppliers list. Purchases already recorded stay in history.',
-    deleteDialogConfirm: "Delete",
+      '"{name}" stays on the list as inactive. Purchases already recorded stay in history. You can reactivate later.',
+    deleteDialogConfirm: "Deactivate",
     reactivate: "Reactivate",
 
     // Toasts
@@ -5836,8 +5838,8 @@ export const en = {
     supplierUpdatedDesc: "{name} was updated successfully",
     supplierCreatedTitle: "Supplier created",
     supplierCreatedDesc: "{name} was created successfully",
-    supplierDeletedTitle: "Supplier deleted",
-    supplierDeletedDesc: "{name} was removed from the list",
+    supplierDeletedTitle: "Supplier deactivated",
+    supplierDeletedDesc: "{name} is inactive. Purchases stay in history",
     supplierReactivatedTitle: "Supplier reactivated",
     supplierReactivatedDesc: "{name} is active again",
 

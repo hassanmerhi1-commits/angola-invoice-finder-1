@@ -78,6 +78,8 @@ module.exports = function(broadcastTable) {
   // CREATE: Delegated to Transaction Engine
   router.post('/', requirePermission('accounting_payment', 'accounting_receipt'), async (req, res) => {
     applyWriteBranchOverride(req, req.body, ['branchId'], 'PAYMENTS CREATE');
+    // Decided from the token, never from the body: a locked user cannot clear another branch's bills.
+    req.body.restrictBillsToBranch = !!req.branchScope?.forceBranchId;
     const client = await db.pool.connect();
     try {
       await client.query('BEGIN');

@@ -71,6 +71,7 @@ const testFiles = [
   'test/desktopShell.test.js',
   'test/agingAsOf.test.js',
   'test/coaAuditFixes.test.js',
+  'test/supplierAuditFixes.test.js',
 ];
 
 function resolveElectronBinary() {

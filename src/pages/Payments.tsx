@@ -266,8 +266,15 @@ export default function Payments() {
   }, [suppliers, clients]);
 
   const entityPayableItems = useMemo(() => {
-    return entityDialogOpenItems.filter((oi) => isOpenItemDebit(oi.isDebit));
-  }, [entityDialogOpenItems]);
+    // Head office can pay any branch's bill. A branch-locked user only sees their own.
+    const payBranch = treasuryAllBranches ? '' : String(paymentBranchId || '').trim().toLowerCase();
+    return entityDialogOpenItems.filter((oi) => {
+      if (!isOpenItemDebit(oi.isDebit)) return false;
+      const itemBranch = String(oi.branchId || '').trim().toLowerCase();
+      if (!payBranch || !itemBranch) return true;
+      return itemBranch === payBranch;
+    });
+  }, [entityDialogOpenItems, paymentBranchId, treasuryAllBranches]);
 
   const payableTotal = useMemo(() => {
     return entityPayableItems.reduce((sum, oi) => sum + signedOpenItemBalance(oi), 0);
@@ -480,6 +487,11 @@ export default function Payments() {
         ? suppliers.find((s) => String(s.id) === String(entityId))
         : clients.find((c) => String(c.id) === String(entityId)));
     const selected = entityPayableItems.filter(oi => selectedOpenItems.has(oi.id));
+    // Bills are open but none is ticked: this is an advance. Make the user say so.
+    if (entityPayableItems.length > 0 && selected.length === 0
+      && !window.confirm(t.paymentsUi.noDocsSelectedConfirm)) {
+      return;
+    }
 
     const branchId = paymentBranchId;
     const createdBy = user?.id || user?.email || 'user-admin';

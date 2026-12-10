@@ -2248,7 +2248,7 @@ export function useSuppliers(deferInitialLoad = false) {
     if (!result.data && result.error) throw new Error(result.error);
     if (!result.data) await storage.deleteSupplier(supplierId);
     setSuppliers((prev) => {
-      const next = prev.filter((s) => s.id !== supplierId);
+      const next = prev.map((s) => (s.id === supplierId ? { ...s, isActive: false } : s));
       setCachedList(suppliersCacheKey, next);
       return next;
     });

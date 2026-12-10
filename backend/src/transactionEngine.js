@@ -4247,26 +4247,31 @@ async function processPayment(client, paymentData) {
     : [];
 
   const debitWhere = openItemIsDebitSql(db, '');
-  let openInvoices;
+  // No invoice selected means an advance: post the payment and do not pick bills.
+  // A branch-locked caller (restrictBillsToBranch, set by the route from the user's
+  // scope) clears only bills of its own branch, or bills with no branch. Head office
+  // pays any branch's bill it selected.
+  let openInvoices = { rows: [] };
   if (requestedIds.length > 0) {
     const ph = requestedIds.map((_, i) => `$${i + 3}`).join(', ');
+    const params = [entityType, entityId, ...requestedIds];
+    let branchSql = '';
+    if (paymentData.restrictBillsToBranch === true) {
+      params.push(branchId);
+      branchSql = `AND (
+           NULLIF(TRIM(CAST(branch_id AS TEXT)), '') IS NULL
+           OR CAST(branch_id AS TEXT) = $${params.length}
+         )`;
+    }
     openInvoices = await client.query(
       `SELECT * FROM open_items
        WHERE entity_type = $1 AND entity_id = $2
          AND status != 'cleared'
          AND ${debitWhere}
          AND (document_id IN (${ph}) OR id IN (${ph}))
+         ${branchSql}
        ORDER BY document_date ASC`,
-      [entityType, entityId, ...requestedIds],
-    );
-  } else {
-    openInvoices = await client.query(
-      `SELECT * FROM open_items
-       WHERE entity_type = $1 AND entity_id = $2
-         AND status != 'cleared'
-         AND ${debitWhere}
-       ORDER BY document_date ASC`,
-      [entityType, entityId],
+      params,
     );
   }
 

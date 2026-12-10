@@ -507,10 +507,18 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
     clearedAt: oi.cleared_at ?? oi.clearedAt ?? undefined,
   });
 
-  const entityPayableItems = useMemo(
-    () => entityOpenItems.filter((oi) => isOpenItemDebit(oi.isDebit)),
-    [entityOpenItems],
-  );
+  const entityPayableItems = useMemo(() => {
+    // Head office can pay any branch's bill. A branch-locked user only sees their own.
+    const payBranch = canPickBranch
+      ? ''
+      : String(currentBranch?.id || user?.branchId || '').trim().toLowerCase();
+    return entityOpenItems.filter((oi) => {
+      if (!isOpenItemDebit(oi.isDebit)) return false;
+      const itemBranch = String(oi.branchId || '').trim().toLowerCase();
+      if (!payBranch || !itemBranch) return true;
+      return itemBranch === payBranch;
+    });
+  }, [entityOpenItems, currentBranch?.id, user?.branchId, canPickBranch]);
 
   const payableItemsKey = entityPayableItems.map((oi) => oi.id).join('|');
   useEffect(() => {
@@ -1294,6 +1302,11 @@ export function DocumentFormDialog({ open, onOpenChange, documentType, editDocum
           const entType = documentType === 'recibo' ? 'customer' : 'supplier';
           const branchId = currentBranch?.id || user?.branchId || '';
           const selected = entityPayableItems.filter((oi) => selectedOpenItemIds.has(oi.id));
+          // Bills are open but none is ticked: this is an advance. Make the user say so.
+          if (entityPayableItems.length > 0 && selected.length === 0
+            && !window.confirm(t.paymentsUi.noDocsSelectedConfirm)) {
+            return;
+          }
 
           const payRes = await api.payments.create({
             paymentType,

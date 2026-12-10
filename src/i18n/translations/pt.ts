@@ -3616,6 +3616,8 @@ export const pt: TranslationKeys = {
     newReceiptTitle: "Novo Recibo (Recebimento)",
     newPaymentTitle: "Novo Pagamento (a Fornecedor)",
     openDocsToOffset: "Documentos em Aberto (seleccione para compensar)",
+    noDocsSelectedConfirm:
+      "Nenhum documento seleccionado. O valor fica como adiantamento e pode ser aplicado depois aos documentos em aberto mais antigos. Continuar?",
     totalSelected: "Total seleccionado:",
     paymentMethod: "Método de Pagamento",
     paymentSource: "Pagar a partir de",
@@ -5826,11 +5828,11 @@ export const pt: TranslationKeys = {
     createSupplier: "Criar Fornecedor",
     contactPersonPlaceholder: "Ex: João Silva",
     notesPlaceholder: "Observações adicionais...",
-    deleteConfirm: "Eliminar este fornecedor? As compras dele ficam no histórico.",
-    deleteDialogTitle: "Eliminar fornecedor",
+    deleteConfirm: "Desactivar este fornecedor? As compras dele ficam no histórico.",
+    deleteDialogTitle: "Desactivar fornecedor",
     deleteDialogDescription:
-      '"{name}" sai da lista de fornecedores. As compras já lançadas ficam no histórico.',
-    deleteDialogConfirm: "Eliminar",
+      '"{name}" fica na lista como inactivo. As compras já lançadas ficam no histórico. Pode reactivar depois.',
+    deleteDialogConfirm: "Desactivar",
     reactivate: "Reactivar",
 
     // Toasts
@@ -5838,8 +5840,8 @@ export const pt: TranslationKeys = {
     supplierUpdatedDesc: "{name} foi actualizado com sucesso",
     supplierCreatedTitle: "Fornecedor criado",
     supplierCreatedDesc: "{name} foi criado com sucesso",
-    supplierDeletedTitle: "Fornecedor eliminado",
-    supplierDeletedDesc: "{name} foi removido da lista",
+    supplierDeletedTitle: "Fornecedor desactivado",
+    supplierDeletedDesc: "{name} ficou inactivo. As compras ficam no histórico",
     supplierReactivatedTitle: "Fornecedor reactivado",
     supplierReactivatedDesc: "{name} voltou a estar activo",
 

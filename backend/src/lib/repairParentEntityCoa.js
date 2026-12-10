@@ -773,12 +773,12 @@ async function bulkRemapByDocumentJoin(db) {
 async function ensureLeavesFromPostedPurchases(client) {
   const r = await client.query(
     `SELECT name, nif FROM (
-       SELECT TRIM(COALESCE(NULLIF(TRIM(po.supplier_name), ''), NULLIF(TRIM(s.name), ''))) AS name,
+       SELECT TRIM(COALESCE(NULLIF(TRIM(s.name), ''), NULLIF(TRIM(po.supplier_name), ''))) AS name,
               NULLIF(TRIM(s.nif), '') AS nif
        FROM purchase_orders po
        LEFT JOIN suppliers s ON CAST(s.id AS TEXT) = CAST(po.supplier_id AS TEXT)
        UNION
-       SELECT TRIM(COALESCE(NULLIF(TRIM(pi.supplier_name), ''), NULLIF(TRIM(s.name), ''))) AS name,
+       SELECT TRIM(COALESCE(NULLIF(TRIM(s.name), ''), NULLIF(TRIM(pi.supplier_name), ''))) AS name,
               NULLIF(TRIM(s.nif), '') AS nif
        FROM purchase_invoices pi
        LEFT JOIN suppliers s ON CAST(s.id AS TEXT) = CAST(pi.supplier_id AS TEXT)

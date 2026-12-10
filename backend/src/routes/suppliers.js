@@ -4,10 +4,12 @@ const db = require('../db');
 const { openItemDebitAmountCase } = require('../lib/sqlDialect');
 const { auditErpSafe } = require('../lib/erpAudit');
 const { requirePermission } = require('../middleware/requirePermission');
+const { attachUserBranchScope } = require('../middleware/branchScope');
 const {
   ensureSupplierSubAccount,
   deactivateUnusedEntityLeaf,
   moveEntityLeafToParent,
+  syncEntityLeafIdentity,
 } = require('../lib/entityCoaAccounts');
 
 function cleanText(value) {
@@ -19,12 +21,43 @@ function normalizeSupplierNif(value) {
   return nif || null;
 }
 
+function bodyHas(body, ...keys) {
+  return keys.some((key) => Object.prototype.hasOwnProperty.call(body || {}, key));
+}
+
+function bodyGet(body, ...keys) {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(body || {}, key)) return body[key];
+  }
+  return undefined;
+}
+
+function asActiveFlag(value) {
+  const active = !(value === false || value === 0 || value === '0' || value === 'false');
+  return db.engine === 'postgres' ? active : (active ? 1 : 0);
+}
+
 module.exports = function(broadcastTable) {
   const router = express.Router();
+  router.use(attachUserBranchScope);
 
-  router.get('/', async (req, res) => {
+  // Every screen that picks a supplier (purchases, payments, products, statements) has one of these.
+  router.get('/', requirePermission(
+    'purchase_create', 'accounting_view', 'accounting_payment', 'reports_supplier_statement', 'inventory_view',
+  ), async (req, res) => {
     try {
-      // One grouped scan of open_items instead of a correlated subquery per supplier row.
+      // A branch-locked user sees that branch's open items, plus items with no branch.
+      // Head office keeps the company total.
+      const branchId = req.branchScope?.forceBranchId || null;
+      const params = [];
+      let branchSql = '';
+      if (branchId) {
+        params.push(branchId);
+        branchSql = `AND (
+             NULLIF(TRIM(CAST(oi.branch_id AS TEXT)), '') IS NULL
+             OR CAST(oi.branch_id AS TEXT) = $1
+           )`;
+      }
       const result = await db.query(
         `SELECT s.*, COALESCE(b.balance, 0) AS balance
          FROM suppliers s
@@ -34,9 +67,11 @@ module.exports = function(broadcastTable) {
            ) AS balance
            FROM open_items oi
            WHERE oi.entity_type = 'supplier' AND oi.status != 'cleared'
+           ${branchSql}
            GROUP BY oi.entity_id
          ) b ON b.entity_id = s.id
-         ORDER BY s.is_active DESC, s.name`
+         ORDER BY s.is_active DESC, s.name`,
+        params,
       );
       res.json(result.rows);
     } catch (error) {
@@ -212,45 +247,117 @@ module.exports = function(broadcastTable) {
   });
 
   router.put('/:id', requirePermission('purchase_create', 'admin_settings'), async (req, res) => {
+    const client = await db.pool.connect();
     try {
+      await client.query('BEGIN');
       const { id } = req.params;
-      const { name, nif, email, phone, accountantPhone, accountant_phone, address, city, country, contactPerson, paymentTerms, notes, isActive, accountParentCode } = req.body;
-      const accountantPhoneValue = cleanText(accountantPhone ?? accountant_phone);
-      const result = await db.query(
-        `UPDATE suppliers 
-         SET name = $1, nif = $2, email = $3, phone = $4, accountant_phone = $5, address = $6, city = $7, 
-             country = $8, contact_person = $9, payment_terms = $10, notes = $11, is_active = $12, updated_at = CURRENT_TIMESTAMP
-         WHERE id = $13 RETURNING *`,
-        [name, nif, email, phone, accountantPhoneValue, address, city, country, contactPerson, paymentTerms, notes, isActive, id]
-      );
+      const body = req.body || {};
+      const existing = await client.query('SELECT * FROM suppliers WHERE id = $1', [id]);
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Supplier not found' });
+      }
+      const prev = existing.rows[0];
+
+      if (bodyHas(body, 'name') && !cleanText(bodyGet(body, 'name'))) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Nome do fornecedor é obrigatório' });
+      }
+      // An empty NIF may not wipe a NIF that exists. A legacy supplier that never had one
+      // (batch import allows it) can still be edited or reactivated: its NIF is left alone.
+      const nifSent = bodyHas(body, 'nif');
+      const nifValue = nifSent ? normalizeSupplierNif(bodyGet(body, 'nif')) : null;
+      if (nifSent && !nifValue && normalizeSupplierNif(prev.nif)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'NIF do fornecedor é obrigatório' });
+      }
+
+      const sets = [];
+      const params = [];
+      const add = (column, value) => {
+        params.push(value);
+        sets.push(`${column} = $${params.length}`);
+      };
+      if (bodyHas(body, 'name')) add('name', cleanText(bodyGet(body, 'name')));
+      if (nifSent && nifValue) add('nif', nifValue);
+      if (bodyHas(body, 'email')) add('email', cleanText(bodyGet(body, 'email')));
+      if (bodyHas(body, 'phone')) add('phone', cleanText(bodyGet(body, 'phone')));
+      if (bodyHas(body, 'accountantPhone', 'accountant_phone')) {
+        add('accountant_phone', cleanText(bodyGet(body, 'accountantPhone', 'accountant_phone')));
+      }
+      if (bodyHas(body, 'address')) add('address', cleanText(bodyGet(body, 'address')));
+      if (bodyHas(body, 'city')) add('city', cleanText(bodyGet(body, 'city')));
+      if (bodyHas(body, 'country')) add('country', cleanText(bodyGet(body, 'country')) || 'Angola');
+      if (bodyHas(body, 'contactPerson', 'contact_person')) {
+        add('contact_person', cleanText(bodyGet(body, 'contactPerson', 'contact_person')));
+      }
+      if (bodyHas(body, 'paymentTerms', 'payment_terms')) {
+        add('payment_terms', bodyGet(body, 'paymentTerms', 'payment_terms') || '30_days');
+      }
+      if (bodyHas(body, 'notes')) add('notes', cleanText(bodyGet(body, 'notes')));
+      if (bodyHas(body, 'isActive', 'is_active')) {
+        add('is_active', asActiveFlag(bodyGet(body, 'isActive', 'is_active')));
+      }
+
+      let row = prev;
+      if (sets.length > 0) {
+        params.push(id);
+        const result = await client.query(
+          `UPDATE suppliers SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP
+            WHERE id = $${params.length} RETURNING *`,
+          params,
+        );
+        row = result.rows[0] || prev;
+      }
+
+      const nameChanged = cleanText(row.name) !== cleanText(prev.name);
+      const nifChanged = normalizeSupplierNif(row.nif) !== normalizeSupplierNif(prev.nif);
+      if (nameChanged || nifChanged) {
+        await syncEntityLeafIdentity(client, {
+          entityType: 'supplier',
+          oldName: prev.name,
+          oldNif: prev.nif,
+          newName: row.name,
+          newNif: row.nif,
+        });
+      }
+
       let movedAccount = null;
-      const parentCode = String(accountParentCode || '').trim();
+      const parentCode = String(body.accountParentCode || body.account_parent_code || '').trim();
       if (parentCode) {
         try {
-          movedAccount = await moveEntityLeafToParent(db, {
-            name,
-            nif,
+          movedAccount = await moveEntityLeafToParent(client, {
+            name: row.name,
+            nif: row.nif,
             parentCode,
           });
-          if (movedAccount?.moved) await broadcastTable('chart_of_accounts');
         } catch (moveErr) {
           console.warn('[SUPPLIERS] Category move skipped:', moveErr.message);
         }
       }
+
+      await client.query('COMMIT');
       await broadcastTable('suppliers');
+      if (nameChanged || nifChanged || movedAccount?.moved) await broadcastTable('chart_of_accounts');
       auditErpSafe(req, {
         table: 'suppliers',
         id,
         action: 'update',
-        description: `Fornecedor actualizado: ${name || id}`,
-        newValues: { name, nif, isActive },
+        description: `Fornecedor actualizado: ${row.name || id}`,
+        newValues: { name: row.name, nif: row.nif, isActive: row.is_active },
       });
-      const row = result.rows[0];
       if (movedAccount) row._movedAccount = movedAccount;
       res.json(row);
     } catch (error) {
+      try { await client.query('ROLLBACK'); } catch (_) { /* already closed */ }
       console.error('[SUPPLIERS ERROR]', error);
+      const msg = String(error.message || '');
+      if (error.code === 'SQLITE_CONSTRAINT' || error.code === '23505' || /unique|duplicate/i.test(msg)) {
+        return res.status(409).json({ error: 'Já existe um fornecedor com este NIF.' });
+      }
       res.status(500).json({ error: 'Failed to update supplier' });
+    } finally {
+      client.release();
     }
   });
 
@@ -280,16 +387,39 @@ module.exports = function(broadcastTable) {
       }
       const supplier = existing.rows[0];
 
-      await db.query('DELETE FROM suppliers WHERE id = $1', [id]);
+      // Deactivate. A hard delete drops the row the open bills point at, so the
+      // debt leaves the list while the bills stay. Inactive rows stay on the list.
+      const usage = await db.query(
+        `SELECT
+           (SELECT COUNT(*) FROM open_items
+             WHERE entity_type = 'supplier'
+               AND CAST(entity_id AS TEXT) = CAST($1 AS TEXT)
+               AND status != 'cleared') AS open_items,
+           (SELECT COUNT(*) FROM purchase_invoices
+             WHERE CAST(supplier_id AS TEXT) = CAST($1 AS TEXT)) AS invoices,
+           (SELECT COUNT(*) FROM payments
+             WHERE entity_type = 'supplier'
+               AND CAST(entity_id AS TEXT) = CAST($1 AS TEXT)) AS payments`,
+        [id],
+      );
+      const counts = usage.rows[0] || {};
+      const inUse = Number(counts.open_items || 0) + Number(counts.invoices || 0) + Number(counts.payments || 0) > 0;
+      const inactive = db.engine === 'postgres' ? false : 0;
+      await db.query(
+        'UPDATE suppliers SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+        [inactive, id],
+      );
 
-      try {
-        const leaf = await deactivateUnusedEntityLeaf(db, {
-          name: supplier.name,
-          nif: supplier.nif,
-        });
-        if (leaf.deactivated) await broadcastTable('chart_of_accounts');
-      } catch (leafErr) {
-        console.warn('[SUPPLIERS] COA leaf cleanup skipped:', leafErr.message);
+      if (!inUse) {
+        try {
+          const leaf = await deactivateUnusedEntityLeaf(db, {
+            name: supplier.name,
+            nif: supplier.nif,
+          });
+          if (leaf.deactivated) await broadcastTable('chart_of_accounts');
+        } catch (leafErr) {
+          console.warn('[SUPPLIERS] COA leaf cleanup skipped:', leafErr.message);
+        }
       }
 
       await broadcastTable('suppliers');
@@ -297,9 +427,9 @@ module.exports = function(broadcastTable) {
         table: 'suppliers',
         id,
         action: 'delete',
-        description: `Fornecedor eliminado: ${supplier.name || id}`,
+        description: `Fornecedor desactivado: ${supplier.name || id}`,
       });
-      res.json({ success: true, id, deleted: true });
+      res.json({ success: true, id, deactivated: true });
     } catch (error) {
       console.error('[SUPPLIERS ERROR]', error);
       res.status(500).json({ error: 'Failed to delete supplier' });

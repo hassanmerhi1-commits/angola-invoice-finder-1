@@ -192,6 +192,72 @@ async function findEntityLeafCode(client, groupCode, parentCode, name, nif) {
   return best;
 }
 
+/** Leaves under this group whose description carries this NIF, active or not. */
+async function findLeavesByNif(client, groupCode, parentCode, nif) {
+  const want = normalizeNif(nif);
+  if (!want) return [];
+  const candidates = await client.query(
+    `SELECT id, code, name, description, is_active FROM chart_of_accounts
+     WHERE code LIKE $1
+       AND code <> $2
+       AND LENGTH(CAST(code AS TEXT)) > LENGTH($2)
+       AND is_header IS NOT TRUE
+     ORDER BY code`,
+    [`${groupCode}%`, parentCode],
+  ).catch(() => ({ rows: [] }));
+  const token = want.toLowerCase();
+  return (candidates.rows || []).filter((row) => descriptionNifTokens(row.description).includes(token));
+}
+
+/** One leaf owns this NIF. More than one means a split we must not guess at. */
+async function findUniqueNifLeaf(client, groupCode, parentCode, nif) {
+  const hits = await findLeavesByNif(client, groupCode, parentCode, nif);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/**
+ * Keep the entity's existing leaf when the master row is renamed.
+ * Match the old name first, then a NIF that belongs to exactly one leaf.
+ * Returns the code, or null when there is no leaf to rename.
+ */
+async function syncEntityLeafIdentity(client, opts) {
+  const isSupplier = opts?.entityType !== 'customer';
+  const groupCode = isSupplier ? SUPPLIER_GROUP_CODE : CLIENT_GROUP_CODE;
+  const parentCode = isSupplier ? SUPPLIER_PARENT_CODE : CLIENT_PARENT_CODE;
+  const newName = cleanText(opts?.newName);
+  const newNif = normalizeNif(opts?.newNif);
+  const oldName = cleanText(opts?.oldName) || newName;
+  const oldNif = normalizeNif(opts?.oldNif) || newNif;
+  if (!newName) return null;
+
+  let leafId = null;
+  let code = await findEntityLeafCode(client, groupCode, parentCode, oldName, oldNif);
+  if (!code && oldNif) {
+    const unique = await findUniqueNifLeaf(client, groupCode, parentCode, oldNif);
+    if (unique) {
+      code = unique.code;
+      leafId = unique.id;
+    }
+  }
+  if (!code) return null;
+  if (!leafId) {
+    const row = await client.query(
+      'SELECT id FROM chart_of_accounts WHERE code = $1 LIMIT 1',
+      [code],
+    );
+    leafId = row.rows?.[0]?.id || null;
+  }
+  if (!leafId) return code;
+  const nif = newNif || oldNif;
+  await client.query(
+    `UPDATE chart_of_accounts
+        SET name = $1, description = $2, is_active = true, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $3`,
+    [newName, nif ? `NIF: ${nif}` : '', leafId],
+  );
+  return code;
+}
+
 /**
  * A leaf for this entity may exist but be deactivated (unused accounts are
  * pruned from the chart). Reuse it instead of burning a new code.
@@ -1476,6 +1542,7 @@ module.exports = {
   promoteToCategoryHeader,
   ensureSupplierSubAccount,
   ensureClientSubAccount,
+  syncEntityLeafIdentity,
   resolveEntityAccountCode,
   findEntityLeafCode,
   normalizeEntityName,
