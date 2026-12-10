@@ -264,7 +264,7 @@ export default function BalanceSheetReport() {
         >
           <div className="flex items-center gap-4">
             {item.code && (
-              <span className="font-mono text-xs text-muted-foreground w-8">{item.code}</span>
+              <span className="font-mono text-xs text-muted-foreground w-24 shrink-0 whitespace-nowrap">{item.code}</span>
             )}
             <span>{item.description}</span>
           </div>
