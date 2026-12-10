@@ -3,9 +3,9 @@
 **Date:** 2026-12-10  
 **Mode:** The audit was read only. The fixes below were made after approval. Live PostgreSQL `kwanza_erp` was not opened.  
 **Audit verdict:** **FAIL**  
-**After the fixes:** **PASS WITH WARNINGS** on the isolated SQLite harness. The fixes are not committed and are not on the server yet.
+**After the fixes:** **PASS WITH WARNINGS** on the isolated SQLite harness. Shipped in this commit. The server still needs Update NEXOR.
 
-## Fixes applied (2026-12-10, not committed)
+## Fixes applied (2026-12-10)
 
 | Finding | Change |
 |---|---|
