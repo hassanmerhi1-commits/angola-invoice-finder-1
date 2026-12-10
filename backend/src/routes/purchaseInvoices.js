@@ -9,6 +9,24 @@ const { buildPurchaseInvoiceBranchFilter } = require('../lib/branchIdMatch');
 const { attachUserBranchScope, resolveListBranchId, applyWriteBranchOverride, isForeignBranch } = require('../middleware/branchScope');
 const { auditErpSafe } = require('../lib/erpAudit');
 const { parseListPagination } = require('../lib/listPagination');
+const {
+  queryPostingStatus,
+  purchaseInvoiceMoneyChanged,
+  POSTED_PURCHASE_INVOICE_LOCKED,
+} = require('../lib/purchaseInvoicePosting');
+
+/** 409 when a posted invoice would change quantity, price, tax, freight, supplier or total. */
+async function postedMoneyChangeError(queryable, existingId, incomingRow) {
+  if (!existingId) return null;
+  const full = await queryable.query('SELECT * FROM purchase_invoices WHERE id = $1', [existingId]);
+  if (!full.rows[0]) return null;
+  if (!purchaseInvoiceMoneyChanged(fromRow(full.rows[0]), fromRow(incomingRow))) return null;
+  const posting = await queryPostingStatus(queryable, existingId);
+  const posted = (posting.stockMovementIds && posting.stockMovementIds.length > 0)
+    || !!posting.openItemId
+    || !!posting.journalEntryId;
+  return posted ? POSTED_PURCHASE_INVOICE_LOCKED : null;
+}
 
 const UPSERT_SQL = `
   INSERT INTO purchase_invoices (
@@ -417,6 +435,8 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
       if (!write.ok) {
         return res.status(write.statusCode || 403).json({ error: write.error });
       }
+      const locked = await postedMoneyChangeError(client, priorInvoice.rows[0] ? row.id : null, row);
+      if (locked) return res.status(409).json({ error: locked, code: 'POSTED_PURCHASE_INVOICE_LOCKED' });
       row.status = write.status;
       if (priorInvoice.rows[0]) {
         row.created_by = priorInvoice.rows[0].created_by || row.created_by;
@@ -674,6 +694,8 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
       if (!write.ok) {
         return res.status(write.statusCode || 403).json({ error: write.error });
       }
+      const locked = await postedMoneyChangeError(db, existing.rows[0] ? row.id : null, row);
+      if (locked) return res.status(409).json({ error: locked, code: 'POSTED_PURCHASE_INVOICE_LOCKED' });
       row.status = write.status;
       if (existing.rows[0]) {
         row.created_by = existing.rows[0].created_by || row.created_by;

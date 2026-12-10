@@ -266,7 +266,7 @@ function isHeaderAccount(account) {
   return v === true || v === 1 || v === '1' || v === 't' || v === 'true';
 }
 
-/** 311 / 321 keep their own rule (refused for operational posts, allowed for manual ones). */
+/** 311 / 321 are groups. A line names the supplier or customer leaf, never the group. */
 const ENTITY_PARENT_CODES = new Set(['311', '321']);
 
 /** 613 → 61300000: sequence 0 under the header, never a number the leaf counter hands out. */
@@ -456,14 +456,11 @@ async function createJournalEntry(client, params) {
       rejectHeader: params.rejectHeaderAccounts === true,
     });
 
-    // Control accounts 321/311 must not receive operational AP/AR lines.
-    // Manual / adjustment journals may still post to the parent when needed.
+    // 311 and 321 are groups. A supplier or customer line names its own leaf.
     const acctCode = String(account.code || line.accountCode || '').trim();
-    const refType = String(referenceType || '').trim().toLowerCase();
     const allowParent =
       params.allowParentEntityAccount === true
-      || line.allowParentEntityAccount === true
-      || isEditableJournalReferenceType(refType);
+      || line.allowParentEntityAccount === true;
     if (!allowParent && (acctCode === '321' || acctCode === '311')) {
       throw new Error(
         `Cannot post to parent account ${acctCode}. Use the supplier/customer leaf (e.g. ${acctCode}00001).`,
@@ -631,8 +628,7 @@ async function updateJournalEntry(client, entryId, params) {
     const acctCode = String(account.code || line.accountCode || '').trim();
     const allowParent =
       params.allowParentEntityAccount === true
-      || line.allowParentEntityAccount === true
-      || isEditableJournalReferenceType(entry.reference_type);
+      || line.allowParentEntityAccount === true;
     if (!allowParent && (acctCode === '321' || acctCode === '311')) {
       throw new Error(
         `Cannot post to parent account ${acctCode}. Use the supplier/customer leaf (e.g. ${acctCode}00001).`,

@@ -201,6 +201,39 @@ function purchaseInvoiceHasStockLines(lines) {
   );
 }
 
+function roundCommercial(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/** Quantity, price, tax, freight, supplier and total. Notes and references are not part of it. */
+function purchaseInvoiceCommercialKey(inv) {
+  const lines = normalizePurchaseLines(inv?.lines);
+  const lineKey = lines
+    .map((line) => [
+      line.productId,
+      roundCommercial(line.quantity),
+      roundCommercial(line.unitPrice),
+      roundCommercial(line.total),
+    ].join(':'))
+    .sort()
+    .join('|');
+  return [
+    String(inv?.supplierId || '').trim(),
+    roundCommercial(inv?.subtotal),
+    roundCommercial(inv?.ivaTotal),
+    roundCommercial(inv?.total),
+    roundCommercial(inv?.freightCost),
+    roundCommercial(inv?.freightOtherCosts),
+    lineKey,
+  ].join('~');
+}
+
+function purchaseInvoiceMoneyChanged(before, after) {
+  return purchaseInvoiceCommercialKey(before) !== purchaseInvoiceCommercialKey(after);
+}
+
+const POSTED_PURCHASE_INVOICE_LOCKED = 'Esta fatura de compra já foi lançada. Quantidade, preço, imposto e total não podem mudar. Corrija com uma devolução ao fornecedor.';
+
 async function resolveWarehouseForInvoice(client, inv) {
   const raw = String(inv.warehouseId || inv.branchId || inv.branch_id || '').trim();
   if (!raw) return null;
@@ -932,6 +965,8 @@ async function repairShiftedPurchaseJournalDates(db) {
 module.exports = {
   normalizePurchaseLines,
   purchaseInvoiceHasStockLines,
+  purchaseInvoiceMoneyChanged,
+  POSTED_PURCHASE_INVOICE_LOCKED,
   resolveWarehouseForInvoice,
   queryPostingStatus,
   reverseJournalEntry,
