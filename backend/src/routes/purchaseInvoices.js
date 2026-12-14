@@ -148,10 +148,13 @@ function buildPurchaseInvoiceFreightAllocations(lines, totalLandingCosts) {
     return new Map();
   }
 
+  const { purchaseLineNetUnitCost } = require('../lib/purchaseInvoicePosting');
   const normalized = stockLines.map((line) => {
     const qty = Number(line.totalQty || line.quantity || 0);
-    const unitCost = roundMoney(line.unitPrice || 0);
-    const lineTotal = roundMoney(Number(line.total || 0) > 0 ? line.total : unitCost * qty);
+    const unitCost = purchaseLineNetUnitCost(line);
+    const raw = line.total;
+    const totalNum = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+    const lineTotal = totalNum != null && totalNum > 0 ? roundMoney(totalNum) : roundMoney(unitCost * qty);
     return { line, qty, unitCost, lineTotal };
   });
 
@@ -722,6 +725,7 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
   });
 
   function buildPurchaseInvoiceTransactionBody(inv) {
+    const { purchaseLineNetUnitCost } = require('../lib/purchaseInvoicePosting');
     const lines = normalizePurchaseLines(inv.lines);
     const warehouseId = inv.warehouseId || inv.branchId;
     const totalLandingCosts = resolvePurchaseInvoiceLandingCosts(inv);
@@ -730,7 +734,7 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
     const stockEntries = lines
       .filter((l) => l.productId && Number(l.totalQty || l.quantity || 0) > 0)
       .map((l) => {
-        const landed = landedUnitCosts.get(l.productId) ?? roundMoney(l.unitPrice || 0);
+        const landed = landedUnitCosts.get(l.productId) ?? purchaseLineNetUnitCost(l);
         return {
           productId: l.productId,
           productName: l.description || '',
@@ -745,7 +749,7 @@ module.exports = function purchaseInvoicesRoutes(broadcastTable) {
     const priceUpdates = lines
       .filter((l) => l.productId && Number(l.totalQty || l.quantity || 0) > 0)
       .map((l) => {
-        const landed = landedUnitCosts.get(l.productId) ?? roundMoney(l.unitPrice || 0);
+        const landed = landedUnitCosts.get(l.productId) ?? purchaseLineNetUnitCost(l);
         const selling = Number(l.price1 || 0);
         const row = {
           productId: l.productId,

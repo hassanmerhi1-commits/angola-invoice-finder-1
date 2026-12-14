@@ -47,7 +47,26 @@ function journalSignature(lines) {
   );
 }
 
-/** Allocate landing costs into per-product landed unit cost (unitPrice + freight share). */
+/**
+ * Unit cost after the line discounts, before tax.
+ * A positive `total` is that net amount. A zero total with a discount percent
+ * is the unit price after the discount. No discount keeps the unit price.
+ */
+function purchaseLineNetUnitCost(line) {
+  const qty = Number(line?.totalQty || line?.quantity || 0);
+  const gross = roundMoney(line?.unitPrice || line?.unit_price || 0);
+  const raw = line?.total;
+  const totalNum = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+  if (totalNum != null && totalNum > 0 && qty > 0) return roundMoney(totalNum / qty);
+  const disc1 = Number(line?.discountPct ?? line?.discount_pct ?? 0);
+  const disc2 = Number(line?.discountPct2 ?? line?.discount_pct2 ?? 0);
+  if ((disc1 > 0 || disc2 > 0) && gross > 0) {
+    return roundMoney(gross * (1 - disc1 / 100) * (1 - disc2 / 100));
+  }
+  return gross;
+}
+
+/** Allocate landing costs into per-product landed unit cost (net unit price + freight share). */
 function buildLandedUnitCosts(lines, totalLandingCosts) {
   const stockLines = (lines || []).filter(
     (l) => l.productId && Number(l.totalQty || l.quantity || 0) > 0,
@@ -57,8 +76,10 @@ function buildLandedUnitCosts(lines, totalLandingCosts) {
 
   const normalized = stockLines.map((line) => {
     const qty = Number(line.totalQty || line.quantity || 0);
-    const unitCost = roundMoney(line.unitPrice || 0);
-    const lineTotal = roundMoney(Number(line.total || 0) > 0 ? line.total : unitCost * qty);
+    const unitCost = purchaseLineNetUnitCost(line);
+    const raw = line.total;
+    const totalNum = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+    const lineTotal = totalNum != null && totalNum > 0 ? roundMoney(totalNum) : roundMoney(unitCost * qty);
     return { line, qty, unitCost, lineTotal };
   });
 
@@ -600,7 +621,7 @@ async function postPurchaseInvoiceAccountingPhased(client, invInput, opts = {}) 
       if (!line.productId || Number(line.totalQty || line.quantity || 0) <= 0) continue;
       const qty = Number(line.totalQty || line.quantity || 0);
       const unitCost = Number(
-        landedByProduct.get(line.productId) ?? line.unitPrice ?? 0,
+        landedByProduct.get(line.productId) ?? purchaseLineNetUnitCost(line),
       );
       const stockSp = await withSavepoint(client, `pi_stock_${i}`, async () => {
         const movement = await recordStockMovement(client, {
@@ -964,6 +985,7 @@ async function repairShiftedPurchaseJournalDates(db) {
 
 module.exports = {
   normalizePurchaseLines,
+  purchaseLineNetUnitCost,
   purchaseInvoiceHasStockLines,
   purchaseInvoiceMoneyChanged,
   POSTED_PURCHASE_INVOICE_LOCKED,

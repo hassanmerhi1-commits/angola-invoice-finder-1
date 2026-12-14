@@ -4675,7 +4675,8 @@ export default function PurchaseInvoices() {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-0">
                 {lines.filter(l => l.productId && l.totalQty > 0).map(l => {
                   const perUnit = freightAllocations[l.productId] || 0;
-                  const effectiveCost = l.unitPrice + perUnit;
+                  const netUnit = l.totalQty > 0 ? l.total / l.totalQty : l.unitPrice;
+                  const effectiveCost = netUnit + perUnit;
                   return (
                     <div key={l.productId} className="flex justify-between text-[10px]">
                       <span className="truncate max-w-[120px]">{l.description}</span>

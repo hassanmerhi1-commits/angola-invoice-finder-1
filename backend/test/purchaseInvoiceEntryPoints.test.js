@@ -251,4 +251,48 @@ describe('purchase invoice entry points', { concurrency: 1 }, () => {
       assert.ok(posted.openItemId);
     });
   });
+
+  it('a line discount is the inventory cost and the selling price stays', async () => {
+    await harness.withClient(async (client) => {
+      const seed = await seedSupplierAndProduct(client);
+      await client.query('UPDATE products SET price = 200 WHERE id = $1', [seed.productId]);
+      const supplier = await client.query('SELECT name FROM suppliers WHERE id = $1', [seed.supplierId]);
+      const net = 900;
+      const inv = await insertPurchaseInvoice(client, {
+        invoiceNumber: 'FC-DISC-1',
+        supplierId: seed.supplierId,
+        supplierName: supplier.rows[0].name,
+        date: '2026-06-01',
+        branchId: seed.branchId,
+        createdBy: seed.userId,
+        lines: [{
+          productId: seed.productId,
+          quantity: 10,
+          totalQty: 10,
+          unitPrice: 100,
+          discountPct: 10,
+          total: net,
+        }],
+        subtotal: net,
+        total: net,
+      });
+      const posted = await postPurchaseInvoiceAccountingPhased(client, inv);
+      assert.equal(posted.success, true, (posted.errors || []).join('; '));
+      const movement = await client.query(
+        `SELECT unit_cost FROM stock_movements
+         WHERE reference_type = 'purchase_invoice' AND reference_id = $1 AND movement_type = 'IN'`,
+        [inv.id],
+      );
+      assert.equal(Number(movement.rows[0].unit_cost), 90);
+      const product = await client.query(
+        'SELECT cost, avg_cost, last_cost, price FROM products WHERE id = $1',
+        [seed.productId],
+      );
+      assert.equal(Number(product.rows[0].cost), 90);
+      assert.equal(Number(product.rows[0].avg_cost), 90);
+      assert.equal(Number(product.rows[0].last_cost), 90);
+      assert.equal(Number(product.rows[0].price), 200);
+      assert.equal(await debit212(client, [inv.id]), net);
+    });
+  });
 });
