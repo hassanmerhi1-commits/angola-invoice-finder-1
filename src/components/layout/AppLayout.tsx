@@ -32,7 +32,7 @@ export function AppLayout() {
   // Re-render the open page when the theme changes so frozen tile/toolbar
   // class strings are not left on the previous palette.
   useColorThemeId();
-  const { branches, currentBranch, setOperatingBranch } = useBranchScope();
+  const { branches, currentBranch, setOperatingBranch, apiBranchId } = useBranchScope();
   const { user, logout } = useAuth();
   const location = useLocation();
   const { toast } = useToast();
@@ -60,7 +60,7 @@ export function AppLayout() {
     };
     let idleId: number | undefined;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const run = () => prefetchCoreRoutes();
+    const run = () => prefetchCoreRoutes(apiBranchId);
     if (typeof w.requestIdleCallback === 'function') {
       idleId = w.requestIdleCallback(run, { timeout: 2500 });
     } else {
@@ -72,7 +72,7 @@ export function AppLayout() {
       }
       if (timeoutId != null) clearTimeout(timeoutId);
     };
-  }, [user]);
+  }, [user, apiBranchId]);
 
   // Keep the shared company profile (name, NIF, address, logo, ...) in sync with the
   // server: hydrate once after login, then refetch whenever any terminal updates it.

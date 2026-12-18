@@ -32,6 +32,35 @@ interface DashboardKPIs {
 // Session-scoped SWR for KPIs: paint last values instantly, refresh in background.
 const KPI_CACHE_TTL_MS = 30_000;
 const kpiCache = new Map<string, { at: number; kpis: DashboardKPIs | null }>();
+const kpiInflight = new Map<string, Promise<DashboardKPIs | null>>();
+
+function loadDashboardKpis(apiBranchId?: string): Promise<DashboardKPIs | null> {
+  const cacheKey = String(apiBranchId || 'all');
+  const entry = kpiCache.get(cacheKey);
+  if (entry?.kpis && Date.now() - entry.at < KPI_CACHE_TTL_MS) {
+    return Promise.resolve(entry.kpis);
+  }
+  const pending = kpiInflight.get(cacheKey);
+  if (pending) return pending;
+  const task = (async () => {
+    const { api } = await import('@/lib/api/client');
+    const result = await api.dashboard.kpis(apiBranchId);
+    if (result.data) {
+      kpiCache.set(cacheKey, { at: Date.now(), kpis: result.data });
+      return result.data as DashboardKPIs;
+    }
+    return entry?.kpis ?? null;
+  })().finally(() => {
+    if (kpiInflight.get(cacheKey) === task) kpiInflight.delete(cacheKey);
+  });
+  kpiInflight.set(cacheKey, task);
+  return task;
+}
+
+/** Warm the four cards while the app is idle, so opening Dashboard does not wait on the network. */
+export function prefetchDashboardKpis(apiBranchId?: string): void {
+  void loadDashboardKpis(apiBranchId).catch(() => {});
+}
 
 export default function Dashboard() {
   const navigate = useNavigate();
@@ -45,25 +74,50 @@ export default function Dashboard() {
   const cacheKey = String(apiBranchId || 'all');
   const cached = kpiCache.get(cacheKey);
   const [kpis, setKpis] = useState<DashboardKPIs | null>(cached?.kpis ?? null);
+  // Charts pull 30 days of invoices and recharts. Mount them after the shell paints
+  // so the click is not stuck behind that work.
+  const [showCharts, setShowCharts] = useState(false);
 
-  // Fetch real KPIs (warm-start from cache; skip network while fresh)
   useEffect(() => {
     const entry = kpiCache.get(cacheKey);
     if (entry?.kpis) setKpis(entry.kpis);
-    if (entry && Date.now() - entry.at < KPI_CACHE_TTL_MS) return;
-    (async () => {
-      try {
-        const { api } = await import('@/lib/api/client');
-        const result = await api.dashboard.kpis(apiBranchId);
-        if (result.data) {
-          setKpis(result.data);
-          kpiCache.set(cacheKey, { at: Date.now(), kpis: result.data });
-        }
-      } catch {
-        // API not available — use zeros
-      }
-    })();
+    let cancelled = false;
+    loadDashboardKpis(apiBranchId)
+      .then((data) => {
+        if (!cancelled && data) setKpis(data);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [apiBranchId, cacheKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | undefined;
+    const timeoutId = window.setTimeout(() => {
+      if (cancelled) return;
+      const start = () => {
+        if (!cancelled) setShowCharts(true);
+      };
+      if (typeof w.requestIdleCallback === 'function') {
+        idleId = w.requestIdleCallback(start, { timeout: 700 });
+      } else {
+        start();
+      }
+    }, 50);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      if (idleId != null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleId);
+      }
+    };
+  }, []);
 
   const locale = language === 'pt' ? 'pt-AO' : 'en-GB';
   const fmt = (n: number) => (n || 0).toLocaleString(locale);
@@ -223,12 +277,16 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Financial Charts — lazy chunk so recharts doesn't block the KPI paint */}
+        {/* Financial Charts — after first paint, so the tab change is not waiting on recharts */}
         <div>
           <h3 className={`${theme.sectionLabel} mb-4`}>{d.financialAnalysis}</h3>
-          <Suspense fallback={<div className="h-64 rounded-xl bg-muted/50 border border-border animate-pulse" />}>
-            <DashboardChartsSection />
-          </Suspense>
+          {showCharts ? (
+            <Suspense fallback={<div className="h-64 rounded-xl bg-muted/50 border border-border animate-pulse" />}>
+              <DashboardChartsSection />
+            </Suspense>
+          ) : (
+            <div className="h-64 rounded-xl bg-muted/50 border border-border" />
+          )}
         </div>
 
         {/* Quick Checks */}

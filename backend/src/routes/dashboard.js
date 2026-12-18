@@ -1,7 +1,6 @@
 // Dashboard KPIs API Route
 const express = require('express');
 const db = require('../db');
-const { countLowStockProducts } = require('../lib/lowStock');
 const { attachUserBranchScope, resolveListBranchId } = require('../middleware/branchScope');
 
 function num(value) {
@@ -35,18 +34,14 @@ module.exports = function () {
       const today = new Date().toISOString().split('T')[0];
       const monthStart = `${today.slice(0, 7)}-01`;
 
-      // Range predicates on created_at (not date(created_at)) keep indexes usable,
-      // and all KPI queries run in parallel — this endpoint gates first Dashboard paint.
+      // The four cards only. A stock-ledger scan and catalog counts are not on
+      // this screen, and waiting for them held the click for seconds.
       const emptyCount = () => ({ rows: [{ count: 0, total: 0 }] });
       const [
         todaySales,
         monthSales,
         arResult,
         apResult,
-        lowStock,
-        supplierCount,
-        categoryCount,
-        orderCount,
       ] = await Promise.all([
         db.query(
           branchId
@@ -93,17 +88,6 @@ module.exports = function () {
                WHERE entity_type = 'supplier' AND status != 'cleared' AND remaining_amount > 0.01`,
           branchId ? [branchId] : []
         ).catch(emptyCount),
-        countLowStockProducts({ branchId })
-          .then((count) => ({ rows: [{ count }] }))
-          .catch(emptyCount),
-        db.query('SELECT COUNT(*) AS count FROM suppliers WHERE is_active = 1').catch(emptyCount),
-        db.query('SELECT COUNT(*) AS count FROM categories WHERE is_active = 1').catch(emptyCount),
-        db.query(
-          branchId
-            ? 'SELECT COUNT(*) AS count FROM purchase_orders WHERE branch_id = $1'
-            : 'SELECT COUNT(*) AS count FROM purchase_orders',
-          branchId ? [branchId] : [],
-        ).catch(emptyCount),
       ]);
 
       const openAR = {
@@ -114,8 +98,6 @@ module.exports = function () {
         count: num(apResult.rows[0]?.count),
         total: num(apResult.rows[0]?.total),
       };
-      const lowStockCount = num(lowStock.rows[0]?.count);
-
       res.set('Cache-Control', 'private, max-age=30');
       res.json({
         todaySales: {
@@ -128,13 +110,13 @@ module.exports = function () {
         },
         openAR,
         openAP,
-        lowStockCount,
+        lowStockCount: 0,
         pendingApprovals: 0,
         recentMovements: [],
         monthExpenses: 0,
-        suppliers: parseInt(supplierCount.rows[0]?.count || 0, 10),
-        categories: parseInt(categoryCount.rows[0]?.count || 0, 10),
-        purchaseOrders: parseInt(orderCount.rows[0]?.count || 0, 10),
+        suppliers: 0,
+        categories: 0,
+        purchaseOrders: 0,
       });
     } catch (error) {
       console.error('[DASHBOARD ERROR]', error);

@@ -28,8 +28,9 @@ export function prefetchRoute(path: string): void {
 }
 
 /** Core screens most users open after login. */
-export function prefetchCoreRoutes(): void {
+export function prefetchCoreRoutes(apiBranchId?: string): void {
   for (const path of [
+    '/',
     '/pos',
     '/inventory',
     '/purchase-invoices',
@@ -40,4 +41,7 @@ export function prefetchCoreRoutes(): void {
   ]) {
     prefetchRoute(path);
   }
+  void import('@/pages/Dashboard').then((mod) => {
+    mod.prefetchDashboardKpis(apiBranchId);
+  });
 }
